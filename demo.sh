@@ -18,6 +18,9 @@
 
 set -euo pipefail
 
+# Never stop for a pager (e.g. `git diff`) in the middle of the demo.
+export PAGER=cat GIT_PAGER=cat
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEMO="$(mktemp -d "${TMPDIR:-/tmp}/afs-demo.XXXXXX")"
 PORT=$((20000 + RANDOM % 20000))
@@ -45,14 +48,20 @@ mount_nfs_at() {
 unmount_all() {
     local mp
     for mp in ${MOUNTED[@]+"${MOUNTED[@]}"}; do
-        umount "$mp" 2>/dev/null || sudo umount "$mp" 2>/dev/null || sudo umount -f "$mp" 2>/dev/null || true
+        umount "$mp" 2>/dev/null || umount -f "$mp" 2>/dev/null ||
+            sudo umount "$mp" 2>/dev/null || sudo umount -f "$mp" 2>/dev/null || true
     done
     MOUNTED=()
 }
 
 start_server() {
+    # Run the server in its own process group so Ctrl-C reaches only the
+    # script: cleanup must unmount while the server is still alive, or the
+    # unmount hangs on a dead NFS server.
+    set -m
     "$AFS" -c "$DEMO/afs.yaml" serve --listen "127.0.0.1:$PORT" "$@" >>"$DEMO/serve.log" 2>&1 &
     SERVER_PID=$!
+    set +m
     for _ in $(seq 1 600); do
         if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
             return
@@ -88,6 +97,7 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 # ---------------------------------------------------------------------------
 bold "Building afs"
