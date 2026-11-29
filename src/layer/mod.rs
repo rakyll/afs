@@ -13,6 +13,7 @@ use crate::error::FsResult;
 
 pub mod gcs;
 pub mod git;
+pub mod inline;
 pub mod snapshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

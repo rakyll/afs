@@ -39,3 +39,12 @@ mounts:
     source: gs://my-bucket/datasets/v3
     mode: ro
     listing_ttl_secs: 300  # pick up new objects every 5 minutes
+
+# Files with inline content, layered over whichever mount holds them (and
+# winning over that mount's source). They are copy-on-write like any other
+# file: the agent's edits persist, and snapshots capture them.
+files:
+  - path: /src/app/AGENTS.md
+    content: |
+      - Run `cargo test` to ensure that tests are passing.
+      - Do not modify the public API.

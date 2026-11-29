@@ -19,6 +19,17 @@ pub struct Config {
     pub nfs: NfsConfig,
     #[serde(default)]
     pub mounts: Vec<MountConfig>,
+    /// Files whose content is given inline, layered over the mounts' sources.
+    #[serde(default)]
+    pub files: Vec<FileConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    /// Location inside the workspace, e.g. "/AGENTS.md".
+    pub path: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -160,6 +171,22 @@ impl Config {
             *p = normalize_mount_path(p)?;
             if !seen.contains(p) {
                 bail!("snapshots.exclude: /{p} is not a mount path");
+            }
+        }
+        for f in &mut cfg.files {
+            f.path = normalize_mount_path(&f.path).with_context(|| format!("files: {:?}", f.path))?;
+            if f.path.is_empty() {
+                bail!("files: path must name a file, not the workspace root");
+            }
+        }
+        // `p` is `dir` or below it.
+        let under = |p: &str, dir: &str| p == dir || p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
+        for (i, f) in cfg.files.iter().enumerate() {
+            if let Some(m) = cfg.mounts.iter().find(|m| !m.path.is_empty() && under(&m.path, &f.path)) {
+                bail!("files: /{} conflicts with mount /{}", f.path, m.path);
+            }
+            if let Some(g) = cfg.files.iter().enumerate().find(|(j, g)| *j != i && under(&g.path, &f.path)) {
+                bail!("files: /{} conflicts with /{}", f.path, g.1.path);
             }
         }
         Ok(cfg)

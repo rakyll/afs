@@ -8,6 +8,7 @@ use fs4::fs_std::FileExt;
 use crate::config::{Config, Mode, MountConfig};
 use crate::layer::gcs::GcsLower;
 use crate::layer::git::{self, GitSource};
+use crate::layer::inline::{self, InlineLower};
 use crate::layer::snapshot::SnapshotLower;
 use crate::layer::Lower;
 use crate::overlay::Overlay;
@@ -88,20 +89,29 @@ impl Workspace {
             );
         }
 
+        let mount_paths: Vec<&str> = mcs.iter().map(|m| m.path.as_str()).collect();
+        let mut inline = inline::assign(&mount_paths, config.files.iter().map(|f| (f.path.as_str(), f.content.as_str())));
+
         let mut mounts = Vec::new();
-        for mc in &mcs {
+        for (mc, files) in mcs.iter().zip(inline.iter_mut()) {
             let is_root = mc.path.is_empty();
             let snapshot = !config.snapshot_excluded(&mc.path);
             if base.is_some() && !is_root && snapshot {
                 continue; // content comes from the snapshot
             }
-            let lower: Option<Arc<dyn Lower>> = match (&base, is_root) {
+            let mut lower: Option<Arc<dyn Lower>> = match (&base, is_root) {
                 (Some(m), true) => Some(Arc::new(SnapshotLower::new(store.clone(), m.clone(), config.cache_dir()))),
                 _ => match &mc.source {
                     Some(src) => Some(open_lower(src, mc, &config, &store).await.with_context(|| format!("mount /{}", mc.path))?),
                     None => None,
                 },
             };
+            // A snapshot already holds the inline files as they were then
+            // (including any agent edits), so they're only added to live sources.
+            let from_snapshot = base.is_some() && is_root;
+            if !files.is_empty() && !from_snapshot {
+                lower = Some(Arc::new(InlineLower::new(lower, std::mem::take(files))));
+            }
             let overlay = Overlay::new(uppers.join(upper_key(&mc.path)), lower, mc.mode == Mode::Ro)?;
             if is_root && base.is_some() && !overlay.is_upper_empty()? {
                 bail!("workspace has local changes; pass --reset to discard them and boot from the snapshot");

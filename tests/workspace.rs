@@ -34,6 +34,10 @@ fn make_repo(dir: &Path) {
 /// A workspace whose root is a git repo, with a second repo mounted at /data
 /// and a read-only repo at /ref.
 async fn setup(tmp: &Path, extra: &str) -> Workspace {
+    setup_with(tmp, extra, "").await
+}
+
+async fn setup_with(tmp: &Path, extra: &str, top: &str) -> Workspace {
     write(&tmp.join("base/README"), "base readme");
     write(&tmp.join("base/src/main.rs"), "fn main() {}");
     write(&tmp.join("base/src/lib.rs"), "// lib");
@@ -60,6 +64,7 @@ mounts:
   - path: /ref
     source: "{ref_}"
     mode: ro
+{top}
 "#,
         base = url("base"),
         data = url("data"),
@@ -208,6 +213,73 @@ async fn snapshot_roundtrip() {
     let notes = ino(vfs, "notes.md").await.unwrap();
     vfs.write(notes, 0, b"AGENT").await.unwrap();
     assert_eq!(read(vfs, "notes.md").await, "AGENT notes");
+}
+
+#[tokio::test]
+async fn inline_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = r#"
+files:
+  - path: /AGENTS.md
+    content: |
+      - Run tests.
+  - path: /README
+    content: "inline readme"
+  - path: /data/NOTES.md
+    content: "notes"
+  - path: /ref/deep/x.txt
+    content: "x"
+"#;
+    let cfg_path = tmp.path().join("afs.yaml");
+    let id = {
+        let ws = setup_with(tmp.path(), "store: snaps", files).await;
+        let vfs = &ws.vfs;
+        assert_eq!(names(vfs, "").await, [".git", "AGENTS.md", "README", "data", "ref", "src"]);
+        assert_eq!(read(vfs, "AGENTS.md").await, "- Run tests.\n");
+        // Inline files win over the source and land in the owning mount.
+        assert_eq!(read(vfs, "README").await, "inline readme");
+        assert_eq!(names(vfs, "data").await, [".git", "NOTES.md", "table.csv"]);
+        assert_eq!(names(vfs, "ref").await, [".git", "deep", "doc.txt"]);
+        assert_eq!(read(vfs, "ref/deep/x.txt").await, "x");
+        let x = ino(vfs, "ref/deep/x.txt").await.unwrap();
+        assert_eq!(vfs.write(x, 0, b"y").await.unwrap_err(), Errno::ROFS);
+
+        // They are copy-on-write like any other lower file.
+        let agents = ino(vfs, "AGENTS.md").await.unwrap();
+        vfs.write(agents, 2, b"RUN").await.unwrap();
+        vfs.remove(ROOT_INO, "README", false).await.unwrap();
+        ws.snapshot(None).await.unwrap().summary.id
+    };
+
+    // Edits survive a restart.
+    let ws = Workspace::open(Config::load(&cfg_path).unwrap(), None, false).await.unwrap();
+    assert_eq!(read(&ws.vfs, "AGENTS.md").await, "- RUN tests.\n");
+    assert_eq!(ino(&ws.vfs, "README").await, Err(Errno::NOENT));
+    drop(ws);
+
+    // A snapshot keeps them as captured; inline files don't override it.
+    let ws = Workspace::open(Config::load(&cfg_path).unwrap(), Some(&id), true).await.unwrap();
+    assert_eq!(read(&ws.vfs, "AGENTS.md").await, "- RUN tests.\n");
+    assert_eq!(ino(&ws.vfs, "README").await, Err(Errno::NOENT));
+    assert_eq!(read(&ws.vfs, "data/NOTES.md").await, "notes");
+    // Excluded mounts stay live, inline files included.
+    assert_eq!(read(&ws.vfs, "ref/deep/x.txt").await, "x");
+}
+
+#[test]
+fn inline_file_conflicts_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("afs.yaml");
+    for (files, want) in [
+        ("  - path: /data\n    content: x\n", "conflicts with mount /data"),
+        ("  - path: /a\n    content: x\n  - path: /a/b\n    content: y\n", "conflicts with /a/b"),
+        ("  - path: /\n    content: x\n", "not the workspace root"),
+    ] {
+        let cfg = format!("state_dir: s\nmounts:\n  - path: /data\nfiles:\n{files}");
+        fs::write(&path, cfg).unwrap();
+        let err = format!("{:#}", Config::load(&path).unwrap_err());
+        assert!(err.contains(want), "{err}");
+    }
 }
 
 #[test]

@@ -74,6 +74,12 @@ mounts:
   - path: /data
     source: gs://my-bucket/datasets/v3
     mode: ro
+
+files:
+  - path: /src/app/AGENTS.md
+    content: |
+      - Run `go test` to ensure that tests are passing.
+      - Do not modify the public API.
 ```
 
 ```sh
@@ -90,6 +96,12 @@ afs reads its config from `afs.yaml` in the current directory, or from the
 file passed with `-c/--config`. See [`afs.example.yaml`](afs.example.yaml) for
 every option. The workspace root is an empty, writable directory unless a
 mount with `path: /` gives it a source.
+
+`files` adds files with inline content, such as agent instructions. Each one
+is layered over the mount that holds it and wins over that mount's source.
+Agents can edit or delete them like any other file. Their changes persist and
+are captured in snapshots. When booting from a snapshot, the snapshot's copy is
+used. An inline file can't be a mount point or contain one.
 
 ## Snapshots
 
@@ -178,7 +190,7 @@ Code map:
 |---|---|
 | `src/overlay.rs` | copy-on-write overlay (whiteouts, copy-up, rename) |
 | `src/vfs.rs` | mount composition, inode table, namespace lock |
-| `src/layer/` | sources: `gcs`, `git`, `snapshot` |
+| `src/layer/` | sources: `gcs`, `git`, `snapshot`, `inline` |
 | `src/snapshot.rs` | content-addressed store, create/restore |
 | `src/nfs.rs` | NFSv3 server |
 | `src/control.rs` | daemon control socket |
