@@ -68,7 +68,6 @@ snapshots:
   exclude: [/data]
 
 mounts:
-  - path: /
   - path: /src/app
     source: "git+https://github.com/org/app.git#main"
     depth: 1
@@ -89,7 +88,8 @@ afs serve --listen 0.0.0.0:11111
 
 afs reads its config from `afs.yaml` in the current directory, or from the
 file passed with `-c/--config`. See [`afs.example.yaml`](afs.example.yaml) for
-every option.
+every option. The workspace root is an empty, writable directory unless a
+mount with `path: /` gives it a source.
 
 ## Snapshots
 

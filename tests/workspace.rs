@@ -214,7 +214,7 @@ async fn snapshot_roundtrip() {
 fn example_config_parses() {
     let cfg = Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/afs.example.yaml"))).unwrap();
     let paths: Vec<_> = cfg.mounts.iter().map(|m| m.path.as_str()).collect();
-    assert_eq!(paths, ["", "src/app", "data"]);
+    assert_eq!(paths, ["src/app", "data"]);
     assert!(cfg.snapshot_excluded("data"));
 }
 

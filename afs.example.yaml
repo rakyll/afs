@@ -26,10 +26,9 @@ nfs:
   # of other clients' writes.
   actimeo: 1
 
+# The workspace root is an empty, writable directory unless a mount with
+# `path: /` gives it a source.
 mounts:
-  # The workspace root. Without a source it starts empty.
-  - path: /
-
   # A git repo, cloned once into the cache and shared copy-on-write.
   - path: /src/app
     source: "git+https://github.com/rakyll/afs.git#main"
