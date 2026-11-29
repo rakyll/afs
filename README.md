@@ -58,10 +58,9 @@ requires it.
 ```yaml
 # afs.yaml
 mountpoint: /workspace
-state_dir: /var/lib/afs/agent-1
-
-cache:
-  dir: /var/cache/afs
+host:
+  state_dir: /var/lib/afs/agent-1
+  cache_dir: /var/cache/afs
 
 snapshots:
   store: gs://my-bucket/afs-snapshots
@@ -149,9 +148,9 @@ Git uses your normal git configuration (SSH keys, credential helpers).
 <state_dir>/upper/m_src__app   /src/app mount's changes
 <state_dir>/lock               held by the owning afs process
 <state_dir>/control.sock       control socket while serving
-<cache.dir>/git/<key>          shared git clones
-<cache.dir>/gcs/<key>          shared GCS object cache
-<cache.dir>/blobs/<hash>       shared snapshot blob cache
+<cache_dir>/git/<key>          shared git clones
+<cache_dir>/gcs/<key>          shared GCS object cache
+<cache_dir>/blobs/<hash>       shared snapshot blob cache
 ```
 
 ## Semantics and limitations

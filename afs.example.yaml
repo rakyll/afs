@@ -1,19 +1,19 @@
 # Where the agent sees the workspace.
 mountpoint: /workspace
 
-# Per-workspace state: overlay upper layers (the agent's changes), lock, and
-# control socket. One afs process owns a state dir at a time.
-state_dir: /var/lib/afs/agent-1
-
-cache:
+# Where this machine keeps the workspace's state and caches.
+host:
+  # Per-workspace state: overlay upper layers (the agent's changes), lock, and
+  # control socket. One afs process owns a state dir at a time.
+  state_dir: /var/lib/afs/agent-1
   # Shared, content-keyed caches: git clones, GCS objects, snapshot blobs.
   # Point many workspaces at the same dir to download things once
   # (default: <state_dir>/cache).
-  dir: /var/cache/afs
+  cache_dir: /var/cache/afs
 
 snapshots:
   # Where snapshots go: gs://bucket/prefix, file:///path, or a local path
-  # (default: <state_dir>/snapshots).
+  # (default: <host.state_dir>/snapshots).
   store: gs://my-bucket/afs-snapshots
   # Mounts left out of snapshots, e.g. large datasets that don't change.
   exclude: [/data]

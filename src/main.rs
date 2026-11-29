@@ -14,7 +14,7 @@ use afs::workspace::Workspace;
 #[command(name = "afs", version, about = "Overlay filesystem for agent workspaces")]
 struct Cli {
     /// Workspace config file.
-    #[arg(short, long, global = true, default_value = "afs.yaml")]
+    #[arg(short, long, global = true, env = "AFS_CONFIG", default_value = "afs.yaml")]
     config: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
@@ -93,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
                 Ok(())
             }
             Some(other) => bail!("unexpected response: {other:?}"),
-            None => bail!("no afs daemon is running for {}", config.state_dir.display()),
+            None => bail!("no afs daemon is running for {}", config.host.state_dir.display()),
         },
         Cmd::Snapshot { cmd } => match cmd {
             SnapshotCmd::Create { message } => {

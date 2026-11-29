@@ -9,10 +9,8 @@ pub struct Config {
     /// Where the workspace is mounted for the agent.
     #[serde(default = "default_mountpoint")]
     pub mountpoint: PathBuf,
-    /// Per-workspace state: overlay upper dirs, lock, control socket.
-    pub state_dir: PathBuf,
-    #[serde(default)]
-    pub cache: CacheConfig,
+    /// Where this machine keeps the workspace's state and caches.
+    pub host: HostConfig,
     #[serde(default)]
     pub snapshots: SnapshotsConfig,
     #[serde(default)]
@@ -32,20 +30,22 @@ pub struct FileConfig {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CacheConfig {
+pub struct HostConfig {
+    /// Per-workspace state: overlay upper dirs, lock, control socket.
+    pub state_dir: PathBuf,
     /// Shared, content-keyed caches (git clones, GCS objects, snapshot blobs).
     /// Point several workspaces at the same dir to share downloads
-    /// (default: `<state_dir>/cache`).
-    pub dir: Option<PathBuf>,
+    /// (default: `<host.state_dir>/cache`).
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotsConfig {
     /// `gs://bucket/prefix`, `file:///path`, or a local path
-    /// (default: `<state_dir>/snapshots`).
+    /// (default: `<host.state_dir>/snapshots`).
     pub store: Option<String>,
     /// Mount paths whose content is left out of snapshots.
     #[serde(default)]
@@ -142,8 +142,8 @@ impl Config {
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
 
-        cfg.state_dir = expand(&cfg.state_dir, &base);
-        cfg.cache.dir = cfg.cache.dir.map(|p| expand(&p, &base));
+        cfg.host.state_dir = expand(&cfg.host.state_dir, &base);
+        cfg.host.cache_dir = cfg.host.cache_dir.map(|p| expand(&p, &base));
         cfg.mountpoint = expand(&cfg.mountpoint, &base);
         if let Some(s) = &cfg.snapshots.store {
             if !s.contains("://") {
@@ -193,7 +193,7 @@ impl Config {
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.cache.dir.clone().unwrap_or_else(|| self.state_dir.join("cache"))
+        self.host.cache_dir.clone().unwrap_or_else(|| self.host.state_dir.join("cache"))
     }
 
     /// Whether the mount at `path` (normalized) is left out of snapshots.
@@ -205,10 +205,10 @@ impl Config {
         self.snapshots
             .store
             .clone()
-            .unwrap_or_else(|| self.state_dir.join("snapshots").to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.host.state_dir.join("snapshots").to_string_lossy().into_owned())
     }
 
     pub fn control_socket(&self) -> PathBuf {
-        self.state_dir.join("control.sock")
+        self.host.state_dir.join("control.sock")
     }
 }

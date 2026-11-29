@@ -53,17 +53,17 @@ impl Workspace {
     /// snapshot: mounts that were captured in it are replaced by its content,
     /// while mounts excluded from snapshots stay live.
     pub async fn open(config: Config, from_snapshot: Option<&str>, reset: bool) -> anyhow::Result<Workspace> {
-        std::fs::create_dir_all(&config.state_dir)
-            .with_context(|| format!("creating state dir {}", config.state_dir.display()))?;
-        let lock = File::create(config.state_dir.join("lock"))?;
+        std::fs::create_dir_all(&config.host.state_dir)
+            .with_context(|| format!("creating state dir {}", config.host.state_dir.display()))?;
+        let lock = File::create(config.host.state_dir.join("lock"))?;
         if !lock.try_lock_exclusive()? {
             bail!(
                 "workspace state {} is in use by another afs process",
-                config.state_dir.display()
+                config.host.state_dir.display()
             );
         }
 
-        let uppers = config.state_dir.join("upper");
+        let uppers = config.host.state_dir.join("upper");
         if reset && uppers.exists() {
             std::fs::remove_dir_all(&uppers)?;
         }
@@ -124,6 +124,6 @@ impl Workspace {
     }
 
     pub async fn snapshot(&self, label: Option<String>) -> anyhow::Result<Manifest> {
-        snapshot::create(&self.vfs, &self.store, &self.config.state_dir.join("tmp"), label).await
+        snapshot::create(&self.vfs, &self.store, &self.config.host.state_dir.join("tmp"), label).await
     }
 }

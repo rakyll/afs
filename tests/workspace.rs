@@ -50,7 +50,8 @@ async fn setup_with(tmp: &Path, extra: &str, top: &str) -> Workspace {
     let cfg = format!(
         r#"
 mountpoint: mnt
-state_dir: state
+host:
+  state_dir: state
 
 snapshots:
   exclude: [/ref]
@@ -275,7 +276,7 @@ fn inline_file_conflicts_are_rejected() {
         ("  - path: /a\n    content: x\n  - path: /a/b\n    content: y\n", "conflicts with /a/b"),
         ("  - path: /\n    content: x\n", "not the workspace root"),
     ] {
-        let cfg = format!("state_dir: s\nmounts:\n  - path: /data\nfiles:\n{files}");
+        let cfg = format!("host:\n  state_dir: s\nmounts:\n  - path: /data\nfiles:\n{files}");
         fs::write(&path, cfg).unwrap();
         let err = format!("{:#}", Config::load(&path).unwrap_err());
         assert!(err.contains(want), "{err}");
@@ -294,7 +295,7 @@ fn example_config_parses() {
 fn local_sources_are_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("afs.yaml");
-    fs::write(&path, "state_dir: s\nmounts:\n  - path: /\n    source: /opt/tools\n").unwrap();
+    fs::write(&path, "host:\n  state_dir: s\nmounts:\n  - path: /\n    source: /opt/tools\n").unwrap();
     let err = Config::load(&path).unwrap_err().to_string();
     assert!(err.contains("unsupported source"), "{err}");
 }

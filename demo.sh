@@ -110,7 +110,8 @@ EXCLUDE="/reference"
 [[ -n "${AFS_DEMO_GCS:-}" ]] && EXCLUDE+=", /data"
 cat >afs.yaml <<EOF
 mountpoint: workspace
-state_dir: state
+host:
+  state_dir: state
 
 snapshots:
   exclude: [$EXCLUDE]
