@@ -19,6 +19,7 @@ filetime = "0.2"
 fs4 = { version = "0.13", features = ["sync"] }
 futures = "0.3"
 libc = "0.2"
+nfs3_client = { version = "0.7", features = ["tokio"] }
 nfsserve = "0.11"
 object_store = { version = "0.14", features = ["gcp"] }
 parking_lot = "0.12"
