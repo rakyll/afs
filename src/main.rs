@@ -7,7 +7,8 @@ use clap::{Parser, Subcommand};
 
 use afs::config::Config;
 use afs::control::{self, Request, Response};
-use afs::snapshot::{self, Store};
+use afs::blob::Store;
+use afs::snapshot;
 use afs::workspace::Workspace;
 
 #[derive(Parser)]
@@ -106,28 +107,28 @@ async fn main() -> anyhow::Result<()> {
                     None => Workspace::open(config, None, false).await?.snapshot(message).await?.summary,
                 };
                 eprintln!("{} files, {} bytes", summary.files, summary.bytes);
-                println!("{}", summary.id);
+                println!("{}", summary.short_id());
                 Ok(())
             }
             SnapshotCmd::List => {
-                let store = Store::open(&config.snapshot_store())?;
-                for s in store.list().await? {
+                let store = Store::open(&config.snapshot_store(), &config.cache_dir())?;
+                for s in snapshot::list(&store).await? {
                     println!(
                         "{}  {}  {:>6} files  {:>10} bytes  {}",
-                        s.id,
+                        s.short_id(),
                         format_utc(s.created_at),
                         s.files,
                         s.bytes,
-                        s.label.unwrap_or_default()
+                        s.label.as_deref().unwrap_or_default()
                     );
                 }
                 Ok(())
             }
             SnapshotCmd::Restore { id, dest } => {
-                let store = Store::open(&config.snapshot_store())?;
-                let manifest = store.manifest(&id).await?;
-                snapshot::restore(&store, &manifest, &dest, &config.cache_dir()).await?;
-                eprintln!("restored {} into {}", manifest.summary.id, dest.display());
+                let store = Store::open(&config.snapshot_store(), &config.cache_dir())?;
+                let snap = snapshot::find(&store, &id).await?;
+                snapshot::restore(&store, &snap, &dest).await?;
+                eprintln!("restored {} into {}", snap.summary.short_id(), dest.display());
                 Ok(())
             }
         },

@@ -7,12 +7,15 @@
 //! its merged content can be captured as a deduplicated, content-addressed
 //! snapshot.
 
+pub mod blob;
 pub mod config;
 pub mod control;
 pub mod error;
 pub mod layer;
 pub mod nfs;
 pub mod overlay;
+pub mod rollsum;
+pub mod schema;
 pub mod snapshot;
 pub mod vfs;
 pub mod workspace;

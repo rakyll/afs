@@ -1,59 +1,37 @@
-//! Content-addressed workspace snapshots.
+//! Workspace snapshots, stored Perkeep-style as a tree of schema blobs.
 //!
-//! Layout inside the store (a local directory or a GCS prefix):
-//!
-//! ```text
-//! blobs/<h[0..2]>/<blake3>   file contents, deduplicated across all snapshots
-//! snapshots/<id>.json        full manifest (directory tree)
-//! index/<id>.json            small summary used by `snapshot list`
-//! ```
+//! Each regular file is split into content-defined chunks (see `rollsum`),
+//! described by a `file` schema blob. Each directory is a `directory` blob
+//! pointing at a `static-set` of its entries. A snapshot is an `afs-snapshot`
+//! blob naming the root directory, plus a root marker so it can be listed.
+//! Everything is content-addressed, so unchanged chunks, files, and subtrees
+//! are stored once across all snapshots.
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{bail, Context};
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
-use object_store::buffered::BufWriter;
-use object_store::gcp::GoogleCloudStorageBuilder;
-use object_store::local::LocalFileSystem;
-use object_store::path::Path as ObjPath;
-use object_store::prefix::PrefixStore;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 
-use crate::layer::{from_unix_secs, join, unix_secs, Kind};
+use crate::blob::{BlobRef, Store};
+use crate::layer::{from_unix_secs, join, pread, split, unix_secs, Kind};
+use crate::rollsum::Chunker;
+use crate::schema::{format_time, parse_time, Blob, Common, Part, Schema, MAX_REFS};
 use crate::vfs::Vfs;
 
-const CONCURRENCY: usize = 16;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-pub enum Node {
-    Dir {
-        mode: u32,
-        mtime: i64,
-        entries: BTreeMap<String, Node>,
-    },
-    File {
-        mode: u32,
-        mtime: i64,
-        size: u64,
-        hash: String,
-    },
-    Symlink {
-        mtime: i64,
-        target: String,
-    },
-}
+/// Files read, written, or restored at once.
+const FILE_CONCURRENCY: usize = 16;
+/// Schema blobs fetched at once while loading a directory.
+const FETCH_CONCURRENCY: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Summary {
+    /// The snapshot blob's ref.
     pub id: String,
     pub created_at: i64,
     pub label: Option<String>,
@@ -61,321 +39,384 @@ pub struct Summary {
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Manifest {
-    pub version: u32,
-    #[serde(flatten)]
+impl Summary {
+    /// The id as shown to users: enough of the digest to be unique in practice.
+    pub fn short_id(&self) -> &str {
+        let hex = self.id.split_once('-').map_or(self.id.as_str(), |(_, h)| h);
+        &hex[..hex.len().min(16)]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    /// The root `directory` blob.
+    pub root: BlobRef,
     pub summary: Summary,
-    pub root: Node,
 }
 
-impl Manifest {
-    /// Finds the node at a relative path.
-    pub fn lookup(&self, path: &str) -> Option<&Node> {
-        let mut node = &self.root;
-        for comp in path.split('/').filter(|c| !c.is_empty()) {
-            match node {
-                Node::Dir { entries, .. } => node = entries.get(comp)?,
-                _ => return None,
-            }
-        }
-        Some(node)
-    }
+/// A decoded file, directory, or symlink schema blob.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    pub node: Node,
 }
 
-pub struct Store {
-    os: Arc<dyn ObjectStore>,
-    url: String,
+#[derive(Debug, Clone)]
+pub enum Node {
+    Dir { mode: u32, mtime: i64, entries: BlobRef },
+    File { mode: u32, mtime: i64, size: u64, parts: Vec<Part> },
+    Symlink { mtime: i64, target: String },
 }
 
-impl Store {
-    /// Opens `gs://bucket/prefix`, `file:///abs/path`, or a plain local path.
-    pub fn open(url: &str) -> anyhow::Result<Store> {
-        let os: Arc<dyn ObjectStore> = if let Some(rest) = url.strip_prefix("gs://") {
-            let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
-            let gcs = GoogleCloudStorageBuilder::from_env()
-                .with_bucket_name(bucket)
-                .build()?;
-            let prefix = prefix.trim_matches('/');
-            if prefix.is_empty() {
-                Arc::new(gcs)
-            } else {
-                Arc::new(PrefixStore::new(gcs, prefix))
-            }
-        } else {
-            let path = url.strip_prefix("file://").unwrap_or(url);
-            std::fs::create_dir_all(path)
-                .with_context(|| format!("creating snapshot store {path}"))?;
-            Arc::new(LocalFileSystem::new_with_prefix(path)?)
+impl Node {
+    pub fn mtime(&self) -> SystemTime {
+        let secs = match self {
+            Node::Dir { mtime, .. } | Node::File { mtime, .. } | Node::Symlink { mtime, .. } => *mtime,
         };
-        Ok(Store { os, url: url.to_string() })
-    }
-
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    fn blob_path(hash: &str) -> ObjPath {
-        ObjPath::from(format!("blobs/{}/{hash}", &hash[..2]))
-    }
-
-    async fn has_blob(&self, hash: &str) -> anyhow::Result<bool> {
-        match self.os.head(&Self::blob_path(hash)).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    async fn put_blob(&self, hash: &str, local: &Path) -> anyhow::Result<()> {
-        let mut src = tokio::fs::File::open(local).await?;
-        let mut w = BufWriter::new(self.os.clone(), Self::blob_path(hash));
-        tokio::io::copy(&mut src, &mut w).await?;
-        w.shutdown().await?;
-        Ok(())
-    }
-
-    /// Downloads a blob into `cache_dir/blobs` (once) and returns its local path.
-    pub async fn cached_blob(&self, hash: &str, cache_dir: &Path) -> anyhow::Result<PathBuf> {
-        let dir = cache_dir.join("blobs");
-        let local = dir.join(hash);
-        if local.exists() {
-            return Ok(local);
-        }
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!("{hash}.tmp.{}.{:?}", std::process::id(), std::thread::current().id()));
-        let mut out = std::fs::File::create(&tmp)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut stream = self.os.get(&Self::blob_path(hash)).await?.into_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            hasher.update(&chunk);
-            out.write_all(&chunk)?;
-        }
-        if hasher.finalize().to_hex().as_str() != hash {
-            let _ = std::fs::remove_file(&tmp);
-            bail!("blob {hash} is corrupt in store {}", self.url);
-        }
-        std::fs::rename(&tmp, &local)?;
-        Ok(local)
-    }
-
-    async fn put_json<T: Serialize>(&self, path: &str, v: &T) -> anyhow::Result<()> {
-        let data = serde_json::to_vec(v)?;
-        self.os.put(&ObjPath::from(path), PutPayload::from(data)).await?;
-        Ok(())
-    }
-
-    async fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> anyhow::Result<T> {
-        let data = self.os.get(&ObjPath::from(path)).await?.bytes().await?;
-        Ok(serde_json::from_slice(&data)?)
-    }
-
-    pub async fn list(&self) -> anyhow::Result<Vec<Summary>> {
-        let metas: Vec<_> = self.os.list(Some(&ObjPath::from("index"))).try_collect().await?;
-        let mut out = Vec::new();
-        for m in metas {
-            out.push(self.get_json::<Summary>(m.location.as_ref()).await?);
-        }
-        out.sort_by_key(|s| s.created_at);
-        Ok(out)
-    }
-
-    /// Loads a manifest by full id or unique id prefix.
-    pub async fn manifest(&self, id: &str) -> anyhow::Result<Manifest> {
-        match self.get_json(&format!("snapshots/{id}.json")).await {
-            Ok(m) => return Ok(m),
-            Err(e) if !is_not_found(&e) => return Err(e),
-            Err(_) => {}
-        }
-        let matches: Vec<_> = self
-            .list()
-            .await?
-            .into_iter()
-            .filter(|s| s.id.starts_with(id))
-            .collect();
-        match matches.as_slice() {
-            [s] => self.get_json(&format!("snapshots/{}.json", s.id)).await,
-            [] => bail!("snapshot {id} not found in {}", self.url),
-            _ => bail!("snapshot id {id} is ambiguous"),
-        }
+        from_unix_secs(secs, 0)
     }
 }
 
-fn is_not_found(e: &anyhow::Error) -> bool {
-    matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. }))
+/// A contiguous run of a file's bytes: `size` bytes at `start` in the file
+/// come from `blob` at `offset`, or are zeros if there is no blob.
+#[derive(Debug, Clone)]
+pub struct Span {
+    pub start: u64,
+    pub size: u64,
+    pub blob: Option<BlobRef>,
+    pub offset: u64,
+}
+
+async fn load(store: &Store, r: &BlobRef) -> anyhow::Result<Schema> {
+    let data = store.get(r).await?;
+    Ok(Blob::parse(&data).with_context(|| format!("parsing schema blob {r}"))?.schema)
+}
+
+async fn put(store: &Store, schema: Schema) -> anyhow::Result<BlobRef> {
+    store.put(Blob::new(schema).to_bytes()).await
+}
+
+/// Loads a file, directory, or symlink blob.
+pub async fn entry(store: &Store, r: &BlobRef) -> anyhow::Result<Entry> {
+    let (common, node) = match load(store, r).await? {
+        Schema::Directory { common, entries } => {
+            let node = Node::Dir { mode: common.mode(0o755), mtime: common.mtime(), entries };
+            (common, node)
+        }
+        Schema::File { common, parts } => {
+            let size = parts.iter().map(|p| p.size).sum();
+            let node = Node::File { mode: common.mode(0o644), mtime: common.mtime(), size, parts };
+            (common, node)
+        }
+        Schema::Symlink { common, symlink_target } => {
+            (common.clone(), Node::Symlink { mtime: common.mtime(), target: symlink_target })
+        }
+        _ => bail!("blob {r} is not a file, directory, or symlink"),
+    };
+    Ok(Entry { name: common.file_name, node })
+}
+
+/// Returns the members of a static-set, following `mergeSets`.
+fn members<'a>(store: &'a Store, set: &'a BlobRef) -> BoxFuture<'a, anyhow::Result<Vec<BlobRef>>> {
+    Box::pin(async move {
+        let Schema::StaticSet { mut members, merge_sets } = load(store, set).await? else {
+            bail!("blob {set} is not a static-set");
+        };
+        for sub in &merge_sets {
+            members.extend(self::members(store, sub).await?);
+        }
+        Ok(members)
+    })
+}
+
+/// Loads a directory's entries (from its `entries` static-set).
+pub async fn children(store: &Store, entries: &BlobRef) -> anyhow::Result<Vec<Entry>> {
+    let children: Vec<Entry> = futures::stream::iter(members(store, entries).await?)
+        .map(|m| async move { entry(store, &m).await })
+        .buffered(FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+    for c in &children {
+        // Names come from the store: never let one escape its directory.
+        if c.name.is_empty() || c.name == "." || c.name == ".." || c.name.contains(['/', '\0']) {
+            bail!("invalid entry name {:?} in {entries}", c.name);
+        }
+    }
+    Ok(children)
+}
+
+/// Resolves a file's parts, following `bytesRef` trees, into flat spans.
+pub async fn spans(store: &Store, parts: &[Part]) -> anyhow::Result<Vec<Span>> {
+    let mut out = Vec::new();
+    flatten(store, parts, 0, &mut out).await?;
+    Ok(out)
+}
+
+fn flatten<'a>(store: &'a Store, parts: &'a [Part], base: u64, out: &'a mut Vec<Span>) -> BoxFuture<'a, anyhow::Result<()>> {
+    Box::pin(async move {
+        let mut pos = base;
+        for p in parts {
+            match (&p.blob_ref, &p.bytes_ref) {
+                (Some(_), Some(_)) => bail!("part has both blobRef and bytesRef"),
+                (_, Some(r)) => {
+                    let Schema::Bytes { parts: sub } = load(store, r).await? else {
+                        bail!("blob {r} is not a bytes blob");
+                    };
+                    let mut inner = Vec::new();
+                    flatten(store, &sub, 0, &mut inner).await?;
+                    // Keep only the referenced range [offset, offset+size).
+                    let (lo, hi) = (p.offset, p.offset + p.size);
+                    for s in inner {
+                        let (a, b) = (s.start.max(lo), (s.start + s.size).min(hi));
+                        if a < b {
+                            out.push(Span { start: pos + a - lo, size: b - a, blob: s.blob, offset: s.offset + a - s.start });
+                        }
+                    }
+                }
+                (blob, None) => out.push(Span { start: pos, size: p.size, blob: blob.clone(), offset: p.offset }),
+            }
+            pos += p.size;
+        }
+        Ok(())
+    })
+}
+
+/// Reads `len` bytes of span `s` starting `from` bytes into it.
+async fn read_span(store: &Store, s: &Span, from: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+    match &s.blob {
+        Some(r) => {
+            let data = pread(&store.local(r).await?, s.offset + from, len as u32)?;
+            if (data.len() as u64) < len {
+                bail!("blob {r} is shorter than the file says");
+            }
+            Ok(data)
+        }
+        None => Ok(vec![0; len as usize]),
+    }
+}
+
+/// Reads up to `len` bytes at `offset` from a file's spans.
+pub async fn read(store: &Store, spans: &[Span], offset: u64, len: u32) -> anyhow::Result<Vec<u8>> {
+    let end = offset + len as u64;
+    let mut out = Vec::new();
+    let first = spans.partition_point(|s| s.start + s.size <= offset);
+    for s in spans[first..].iter().take_while(|s| s.start < end) {
+        let from = offset.max(s.start) - s.start;
+        let to = end.min(s.start + s.size) - s.start;
+        out.extend(read_span(store, s, from, to - from).await?);
+    }
+    Ok(out)
+}
+
+/// Downloads every chunk of a file into the local cache.
+pub async fn fetch(store: &Store, spans: &[Span]) -> anyhow::Result<()> {
+    let refs: Vec<BlobRef> = spans.iter().filter_map(|s| s.blob.clone()).collect();
+    futures::stream::iter(refs)
+        .map(|r| async move { store.local(&r).await })
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok(())
+}
+
+/// Writes a file's content to `dest`.
+pub async fn write_file(store: &Store, spans: &[Span], dest: &Path) -> anyhow::Result<()> {
+    fetch(store, spans).await?;
+    let mut out = std::fs::File::create(dest)?;
+    let mut size = 0;
+    for s in spans {
+        match &s.blob {
+            Some(_) => {
+                out.seek(SeekFrom::Start(s.start))?;
+                out.write_all(&read_span(store, s, 0, s.size).await?)?;
+            }
+            None => {} // a hole: left sparse
+        }
+        size = s.start + s.size;
+    }
+    out.set_len(size)?;
+    Ok(())
+}
+
+/// Lists the snapshots in the store, oldest first.
+pub async fn list(store: &Store) -> anyhow::Result<Vec<Summary>> {
+    let mut out: Vec<Summary> = futures::stream::iter(store.roots().await?)
+        .map(|r| async move { anyhow::Ok(open(store, &r).await?.summary) })
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
+    out.sort_by_key(|s| s.created_at);
+    Ok(out)
+}
+
+async fn open(store: &Store, r: &BlobRef) -> anyhow::Result<Snapshot> {
+    let Schema::Snapshot { root, created_at, label, files, bytes } = load(store, r).await? else {
+        bail!("blob {r} is not a snapshot");
+    };
+    let summary = Summary { id: r.to_string(), created_at: parse_time(&created_at), label, files, bytes };
+    Ok(Snapshot { root, summary })
+}
+
+/// Finds a snapshot by full ref or by a unique prefix of its digest.
+pub async fn find(store: &Store, id: &str) -> anyhow::Result<Snapshot> {
+    if let Ok(r) = BlobRef::parse(id) {
+        return open(store, &r).await;
+    }
+    let prefix = id.split_once('-').map_or(id, |(_, h)| h);
+    let roots = store.roots().await?;
+    let matches: Vec<_> = roots.iter().filter(|r| r.hex().starts_with(prefix)).collect();
+    match matches.as_slice() {
+        [r] => open(store, r).await,
+        [] => bail!("snapshot {id} not found in {}", store.url()),
+        _ => bail!("snapshot id {id} is ambiguous"),
+    }
 }
 
 fn mtime_secs(t: SystemTime) -> i64 {
     unix_secs(t).0
 }
 
-/// Walks the merged workspace view and builds the tree. Regular files are
-/// recorded with an empty hash and their paths collected for hashing.
-fn walk<'a>(vfs: &'a Vfs, path: String, files: &'a mut Vec<String>) -> BoxFuture<'a, anyhow::Result<Node>> {
+/// Stores a list of parts, nesting them in `bytes` blobs if there are too
+/// many for one schema blob.
+async fn shrink_parts(store: &Store, mut parts: Vec<Part>) -> anyhow::Result<Vec<Part>> {
+    while parts.len() > MAX_REFS {
+        let mut next = Vec::new();
+        for group in parts.chunks(MAX_REFS) {
+            let size = group.iter().map(|p| p.size).sum();
+            let r = put(store, Schema::Bytes { parts: group.to_vec() }).await?;
+            next.push(Part { blob_ref: None, bytes_ref: Some(r), size, offset: 0 });
+        }
+        parts = next;
+    }
+    Ok(parts)
+}
+
+/// Stores a static-set, splitting it with `mergeSets` if it is too large.
+async fn put_set(store: &Store, members: Vec<BlobRef>) -> anyhow::Result<BlobRef> {
+    if members.len() <= MAX_REFS {
+        return put(store, Schema::StaticSet { members, merge_sets: vec![] }).await;
+    }
+    let mut sets = Vec::new();
+    for group in members.chunks(MAX_REFS) {
+        sets.push(put(store, Schema::StaticSet { members: group.to_vec(), merge_sets: vec![] }).await?);
+    }
+    while sets.len() > MAX_REFS {
+        let mut next = Vec::new();
+        for group in sets.chunks(MAX_REFS) {
+            next.push(put(store, Schema::StaticSet { members: vec![], merge_sets: group.to_vec() }).await?);
+        }
+        sets = next;
+    }
+    put(store, Schema::StaticSet { members: vec![], merge_sets: sets }).await
+}
+
+/// Chunks a file out of the VFS and stores it. Returns its parts and size.
+async fn put_content(vfs: &Vfs, store: &Store, path: &str) -> anyhow::Result<(Vec<Part>, u64)> {
+    let mut chunker = Chunker::default();
+    let mut parts = Vec::new();
+    let mut off = 0u64;
+    loop {
+        let data = vfs.read_path(path, off, 1 << 20).await?;
+        if data.is_empty() {
+            break;
+        }
+        off += data.len() as u64;
+        for chunk in chunker.push(&data) {
+            parts.push(Part { size: chunk.len() as u64, blob_ref: Some(store.put(chunk).await?), bytes_ref: None, offset: 0 });
+        }
+    }
+    if let Some(chunk) = chunker.finish() {
+        parts.push(Part { size: chunk.len() as u64, blob_ref: Some(store.put(chunk).await?), bytes_ref: None, offset: 0 });
+    }
+    Ok((shrink_parts(store, parts).await?, off))
+}
+
+/// Stores the subtree at `path`. Returns its schema blob, file count, and bytes.
+fn put_tree<'a>(vfs: &'a Vfs, store: &'a Store, files: &'a Semaphore, path: String) -> BoxFuture<'a, anyhow::Result<(BlobRef, u64, u64)>> {
     Box::pin(async move {
         let attr = vfs.stat_path(&path).await?.with_context(|| format!("{path} vanished"))?;
+        let common = |mode| Common::new(split(&path).1, mode, mtime_secs(attr.mtime));
         Ok(match attr.kind {
             Kind::File => {
-                files.push(path);
-                Node::File { mode: attr.mode, mtime: mtime_secs(attr.mtime), size: attr.size, hash: String::new() }
+                let _permit = files.acquire().await?;
+                let (parts, size) = put_content(vfs, store, &path).await.with_context(|| format!("snapshotting {path}"))?;
+                (put(store, Schema::File { common: common(Some(attr.mode)), parts }).await?, 1, size)
             }
-            Kind::Symlink => Node::Symlink {
-                mtime: mtime_secs(attr.mtime),
-                target: vfs.readlink_path(&path).await?,
-            },
+            Kind::Symlink => {
+                let symlink_target = vfs.readlink_path(&path).await?;
+                (put(store, Schema::Symlink { common: common(None), symlink_target }).await?, 0, 0)
+            }
             Kind::Dir => {
-                let mut entries = BTreeMap::new();
-                for (name, _) in vfs.list_path(&path).await? {
-                    let child = join(&path, &name);
-                    if vfs.excluded_from_snapshot(&child) {
-                        continue;
-                    }
-                    entries.insert(name, walk(vfs, child, files).await?);
-                }
-                Node::Dir { mode: attr.mode, mtime: mtime_secs(attr.mtime), entries }
+                let mut names: Vec<String> = vfs.list_path(&path).await?.into_iter().map(|(n, _)| n).collect();
+                names.sort();
+                names.retain(|n| !vfs.excluded_from_snapshot(&join(&path, n)));
+                let kids = futures::future::try_join_all(names.iter().map(|n| put_tree(vfs, store, files, join(&path, n)))).await?;
+                let (mut nfiles, mut nbytes) = (0, 0);
+                let members = kids
+                    .into_iter()
+                    .map(|(r, f, b)| {
+                        nfiles += f;
+                        nbytes += b;
+                        r
+                    })
+                    .collect();
+                let entries = put_set(store, members).await?;
+                (put(store, Schema::Directory { common: common(Some(attr.mode)), entries }).await?, nfiles, nbytes)
             }
         })
     })
 }
 
-/// Streams a file out of the VFS, hashing it, and uploads it if the store
-/// doesn't already have that content. Returns (hash, size).
-async fn hash_and_upload(vfs: &Vfs, store: &Store, tmp_dir: &Path, path: &str) -> anyhow::Result<(String, u64)> {
-    let tmp = tmp_dir.join(blake3::hash(path.as_bytes()).to_hex().as_str());
-    let mut out = std::fs::File::create(&tmp)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut off = 0u64;
-    loop {
-        let chunk = vfs.read_path(path, off, 1 << 20).await?;
-        if chunk.is_empty() {
-            break;
-        }
-        hasher.update(&chunk);
-        out.write_all(&chunk)?;
-        off += chunk.len() as u64;
-    }
-    drop(out);
-    let hash = hasher.finalize().to_hex().to_string();
-    let res = async {
-        if !store.has_blob(&hash).await? {
-            store.put_blob(&hash, &tmp).await?;
-        }
-        anyhow::Ok(())
-    }
-    .await;
-    let _ = std::fs::remove_file(&tmp);
-    res?;
-    Ok((hash, off))
-}
-
-fn fill(node: &mut Node, path: &str, hashes: &HashMap<String, (String, u64)>, files: &mut u64, bytes: &mut u64) {
-    match node {
-        Node::File { hash, size, .. } => {
-            let (h, s) = &hashes[path];
-            *hash = h.clone();
-            *size = *s;
-            *files += 1;
-            *bytes += *s;
-        }
-        Node::Dir { entries, .. } => {
-            for (name, child) in entries.iter_mut() {
-                fill(child, &join(path, name), hashes, files, bytes);
-            }
-        }
-        Node::Symlink { .. } => {}
-    }
-}
-
 /// Snapshots the merged workspace. Writers are paused for the duration so the
 /// snapshot is a consistent point-in-time view.
-pub async fn create(vfs: &Vfs, store: &Store, tmp_dir: &Path, label: Option<String>) -> anyhow::Result<Manifest> {
-    std::fs::create_dir_all(tmp_dir)?;
+pub async fn create(vfs: &Vfs, store: &Store, label: Option<String>) -> anyhow::Result<Snapshot> {
     let _frozen = vfs.freeze().await;
-
-    let mut paths = Vec::new();
-    let mut root = walk(vfs, String::new(), &mut paths).await?;
-
-    let hashes: HashMap<String, (String, u64)> = futures::stream::iter(paths)
-        .map(|p| async move {
-            let r = hash_and_upload(vfs, store, tmp_dir, &p)
-                .await
-                .with_context(|| format!("snapshotting {p}"))?;
-            anyhow::Ok((p, r))
-        })
-        .buffer_unordered(CONCURRENCY)
-        .try_collect()
-        .await?;
-
-    let (mut files, mut bytes) = (0, 0);
-    fill(&mut root, "", &hashes, &mut files, &mut bytes);
-
-    let mut manifest = Manifest {
-        version: 1,
-        summary: Summary {
-            id: String::new(),
-            created_at: mtime_secs(SystemTime::now()),
-            label,
-            files,
-            bytes,
-        },
-        root,
-    };
-    let id = blake3::hash(&serde_json::to_vec(&manifest)?).to_hex()[..16].to_string();
-    manifest.summary.id = id.clone();
-    store.put_json(&format!("snapshots/{id}.json"), &manifest).await?;
-    store.put_json(&format!("index/{id}.json"), &manifest.summary).await?;
-    Ok(manifest)
+    let files = Semaphore::new(FILE_CONCURRENCY);
+    let (root, nfiles, nbytes) = put_tree(vfs, store, &files, String::new()).await?;
+    let created_at = mtime_secs(SystemTime::now());
+    let r = put(
+        store,
+        Schema::Snapshot { root: root.clone(), created_at: format_time(created_at), label: label.clone(), files: nfiles, bytes: nbytes },
+    )
+    .await?;
+    store.add_root(&r).await?;
+    let summary = Summary { id: r.to_string(), created_at, label, files: nfiles, bytes: nbytes };
+    Ok(Snapshot { root, summary })
 }
 
-/// Materializes a snapshot into `dest` (which must be empty or not exist).
-pub async fn restore(store: &Store, manifest: &Manifest, dest: &Path, cache_dir: &Path) -> anyhow::Result<()> {
-    if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
-        bail!("{} is not empty", dest.display());
-    }
-    std::fs::create_dir_all(dest)?;
-
-    // Create the directory skeleton and symlinks first, collecting files.
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    let mut stack = vec![(dest.to_path_buf(), &manifest.root)];
-    while let Some((p, node)) = stack.pop() {
-        match node {
-            Node::Dir { mode, mtime, entries } => {
-                std::fs::create_dir_all(&p)?;
-                dirs.push((p.clone(), *mode, *mtime));
-                for (name, child) in entries {
-                    stack.push((p.join(name), child));
-                }
-            }
-            Node::Symlink { target, .. } => std::os::unix::fs::symlink(target, &p)?,
-            Node::File { mode, mtime, hash, .. } => files.push((p, *mode, *mtime, hash.clone())),
-        }
-    }
-
-    futures::stream::iter(files)
-        .map(|(p, mode, mtime, hash)| async move {
-            let blob = store.cached_blob(&hash, cache_dir).await?;
-            std::fs::copy(&blob, &p)?;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))?;
-            filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(mtime, 0))?;
-            anyhow::Ok(())
-        })
-        .buffer_unordered(CONCURRENCY)
-        .try_collect::<()>()
-        .await?;
-
-    // Apply directory metadata last (children creation bumps mtimes), deepest first.
-    for (p, mode, mtime) in dirs.into_iter().rev() {
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode))?;
-        filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(mtime, 0))?;
-    }
+fn set_meta(p: &Path, mode: u32, mtime: i64) -> anyhow::Result<()> {
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
+    filetime::set_file_mtime(p, filetime::FileTime::from_unix_time(mtime, 0))?;
     Ok(())
 }
 
-pub fn node_mtime(node: &Node) -> SystemTime {
-    let secs = match node {
-        Node::Dir { mtime, .. } | Node::File { mtime, .. } | Node::Symlink { mtime, .. } => *mtime,
-    };
-    from_unix_secs(secs, 0)
+fn restore_node<'a>(store: &'a Store, files: &'a Semaphore, node: Node, p: PathBuf) -> BoxFuture<'a, anyhow::Result<()>> {
+    Box::pin(async move {
+        match node {
+            Node::Dir { mode, mtime, entries } => {
+                std::fs::create_dir_all(&p)?;
+                let kids = children(store, &entries).await?;
+                futures::future::try_join_all(kids.into_iter().map(|e| restore_node(store, files, e.node, p.join(&e.name)))).await?;
+                // Last, since creating children bumps the mtime.
+                set_meta(&p, mode, mtime)?;
+            }
+            Node::File { mode, mtime, parts, .. } => {
+                let _permit = files.acquire().await?;
+                write_file(store, &spans(store, &parts).await?, &p).await.with_context(|| format!("restoring {}", p.display()))?;
+                set_meta(&p, mode, mtime)?;
+            }
+            Node::Symlink { target, .. } => std::os::unix::fs::symlink(target, &p)?,
+        }
+        Ok(())
+    })
+}
+
+/// Materializes a snapshot into `dest` (which must be empty or not exist).
+pub async fn restore(store: &Store, snapshot: &Snapshot, dest: &Path) -> anyhow::Result<()> {
+    if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
+        bail!("{} is not empty", dest.display());
+    }
+    let root = entry(store, &snapshot.root).await?;
+    let files = Semaphore::new(FILE_CONCURRENCY);
+    restore_node(store, &files, root.node, dest.to_path_buf()).await
 }

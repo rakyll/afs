@@ -12,7 +12,8 @@ use crate::layer::inline::{self, InlineLower};
 use crate::layer::snapshot::SnapshotLower;
 use crate::layer::Lower;
 use crate::overlay::Overlay;
-use crate::snapshot::{self, Manifest, Store};
+use crate::blob::Store;
+use crate::snapshot::{self, Snapshot};
 use crate::vfs::{Mount, Vfs};
 
 /// A workspace opened from its config: the VFS plus the snapshot store. Holds
@@ -41,8 +42,8 @@ async fn open_lower(src: &str, mc: &MountConfig, cfg: &Config, store: &Arc<Store
         let (depth, update) = (mc.depth, mc.update);
         Arc::new(tokio::task::spawn_blocking(move || git::open(&gs, &cache, depth, update)).await??)
     } else if let Some(id) = src.strip_prefix("snapshot:") {
-        let manifest = store.manifest(id).await?;
-        Arc::new(SnapshotLower::new(store.clone(), manifest, cache))
+        let snap = snapshot::find(store, id).await?;
+        Arc::new(SnapshotLower::open(store.clone(), &snap).await?)
     } else {
         bail!("unsupported source {src:?}");
     })
@@ -67,10 +68,10 @@ impl Workspace {
         if reset && uppers.exists() {
             std::fs::remove_dir_all(&uppers)?;
         }
-        let store = Arc::new(Store::open(&config.snapshot_store())?);
+        let store = Arc::new(Store::open(&config.snapshot_store(), &config.cache_dir())?);
 
-        let base: Option<Manifest> = match from_snapshot {
-            Some(id) => Some(store.manifest(id).await?),
+        let base: Option<Snapshot> = match from_snapshot {
+            Some(id) => Some(snapshot::find(&store, id).await?),
             None => None,
         };
 
@@ -100,7 +101,7 @@ impl Workspace {
                 continue; // content comes from the snapshot
             }
             let mut lower: Option<Arc<dyn Lower>> = match (&base, is_root) {
-                (Some(m), true) => Some(Arc::new(SnapshotLower::new(store.clone(), m.clone(), config.cache_dir()))),
+                (Some(s), true) => Some(Arc::new(SnapshotLower::open(store.clone(), s).await?)),
                 _ => match &mc.source {
                     Some(src) => Some(open_lower(src, mc, &config, &store).await.with_context(|| format!("mount /{}", mc.path))?),
                     None => None,
@@ -123,7 +124,7 @@ impl Workspace {
         Ok(Workspace { config, vfs, store, _lock: lock })
     }
 
-    pub async fn snapshot(&self, label: Option<String>) -> anyhow::Result<Manifest> {
-        snapshot::create(&self.vfs, &self.store, &self.config.host.state_dir.join("tmp"), label).await
+    pub async fn snapshot(&self, label: Option<String>) -> anyhow::Result<Snapshot> {
+        snapshot::create(&self.vfs, &self.store, label).await
     }
 }

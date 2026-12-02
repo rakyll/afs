@@ -31,10 +31,13 @@ content-addressed snapshot.
 - **Shareable read-write.** One `afs serve` process is the single source of
   truth for a workspace. Any number of clients can mount it and see each
   other's writes, locally or over NFS from other hosts.
-- **Snapshots.** These capture the merged workspace as a BLAKE3
-  content-addressed tree. File contents are deduplicated across all
-  snapshots. Snapshots go to a local directory or a GCS prefix, and can be
-  restored to a directory or used to boot a new workspace.
+- **Snapshots.** These capture the merged workspace in a
+  [Perkeep](https://perkeep.org)-style blob store. Files are split into
+  content-defined chunks and described by JSON schema blobs, all addressed by
+  BLAKE3 hash. Chunks, files, and directory trees are deduplicated across all
+  snapshots. Snapshots go to GCS, S3, or a local directory (or several at
+  once, as replicas). They can be restored to a directory or used to boot a
+  new workspace.
 - **Served over NFSv3.** This needs no kernel extension and works on macOS
   and Linux.
 
@@ -121,15 +124,46 @@ afs serve --from-snapshot 64e2390823 --reset
   with the snapshot. Mounts that were captured in the snapshot are served
   from it, while excluded mounts stay live. `--reset` discards
   the workspace's existing local changes.
-- **Ids.** Any unique prefix of a snapshot id works.
+- **Ids.** A snapshot's id is the ref of its snapshot blob
+  (`blake3-<hex>`). Any unique prefix of the hex digest works.
 
-Store layout:
+### Store
+
+Snapshots are stored the way [Perkeep](https://perkeep.org) stores data.
+Everything is an immutable blob named by its hash, and files and directories
+are described by JSON [schema blobs](https://perkeep.org/doc/schema/):
+
+- **Chunks.** Regular files are split with bup's rolling checksum into
+  content-defined chunks of 64 KiB to 1 MiB. An edit to a large file adds
+  only the chunks around it. Mounting a snapshot downloads only the chunks
+  that reads touch.
+- **`file`** blobs list a file's chunks as `parts` (`blobRef`, `size`). Very
+  long lists are nested through `bytes` blobs (`bytesRef`).
+- **`directory`** blobs point at a `static-set` holding their entries' schema
+  blobs. Large sets are split with `mergeSets`. `symlink` blobs hold
+  `symlinkTarget`. Names, `unixPermission`, and `unixMtime` follow Perkeep's
+  common attributes.
+- **`afs-snapshot`** blobs name a root directory, plus the creation time,
+  label, and counts. This is afs's only addition to the schema.
+
+```yaml
+snapshots:
+  store: s3://my-bucket/afs              # one store
+  # store: [gs://a/afs, s3://b/afs]     # or replicas: writes go to all,
+                                         # reads use the first that has a blob
+```
+
+A store can be `gs://bucket/prefix`, `s3://bucket/prefix`, `file:///path`,
+or a local path. A blob is uploaded only to the stores that don't already
+have it. Downloads are checked against their hash and cached in
+`<cache_dir>/blobs`. Layout inside each store:
 
 ```
-blobs/<h[0..2]>/<blake3>   file contents (deduplicated)
-snapshots/<id>.json        manifest: directory tree with modes, mtimes, hashes
-index/<id>.json            summary for `snapshot list`
+blobs/<h[0..2]>/blake3-<h>   chunks and schema blobs (deduplicated)
+roots/blake3-<h>             empty marker for each snapshot blob
 ```
+
+Like Perkeep, afs never deletes blobs. There is no garbage collection yet.
 
 ## Credentials
 
@@ -138,6 +172,11 @@ GCS access uses Application Default Credentials. afs looks in this order:
 1. `GOOGLE_APPLICATION_CREDENTIALS`
 2. `gcloud auth application-default login`
 3. The GCE/GKE metadata server
+
+S3 stores read the standard AWS environment variables: `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, and, for
+S3-compatible services such as MinIO or R2, `AWS_ENDPOINT`. On EC2 and ECS,
+instance and task credentials are picked up automatically.
 
 Git uses your normal git configuration (SSH keys, credential helpers).
 
@@ -150,7 +189,7 @@ Git uses your normal git configuration (SSH keys, credential helpers).
 <state_dir>/control.sock       control socket while serving
 <cache_dir>/git/<key>          shared git clones
 <cache_dir>/gcs/<key>          shared GCS object cache
-<cache_dir>/blobs/<hash>       shared snapshot blob cache
+<cache_dir>/blobs/blake3-<h>   shared snapshot blob cache (chunks, schema blobs)
 ```
 
 ## Semantics and limitations
@@ -190,7 +229,10 @@ Code map:
 | `src/overlay.rs` | copy-on-write overlay (whiteouts, copy-up, rename) |
 | `src/vfs.rs` | mount composition, inode table, namespace lock |
 | `src/layer/` | sources: `gcs`, `git`, `snapshot`, `inline` |
-| `src/snapshot.rs` | content-addressed store, create/restore |
+| `src/blob.rs` | blob refs, replicated GCS/S3/local blob store |
+| `src/schema.rs` | Perkeep schema blobs |
+| `src/rollsum.rs` | content-defined chunking |
+| `src/snapshot.rs` | snapshot create/list/restore, tree reading |
 | `src/nfs.rs` | NFSv3 server |
 | `src/control.rs` | daemon control socket |
 | `src/workspace.rs` | builds a workspace from `afs.yaml` |

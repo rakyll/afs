@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use afs::blob::Store;
 use afs::config::Config;
 use afs::error::Errno;
 use afs::snapshot;
@@ -191,11 +192,13 @@ async fn snapshot_roundtrip() {
 
     // Materialize it.
     let cfg = Config::load(&cfg_path).unwrap();
-    let store = snapshot::Store::open(&cfg.snapshot_store()).unwrap();
-    assert_eq!(store.list().await.unwrap().len(), 2);
-    let manifest = store.manifest(&id[..6]).await.unwrap();
+    let store = Store::open(&cfg.snapshot_store(), &cfg.cache_dir()).unwrap();
+    assert_eq!(snapshot::list(&store).await.unwrap().len(), 2);
+    // Ids resolve from a digest prefix, with or without the algorithm.
+    let snap = snapshot::find(&store, &id["blake3-".len()..][..6]).await.unwrap();
+    assert_eq!(snapshot::find(&store, &id[..13]).await.unwrap().summary.id, id);
     let out = tmp.path().join("restored");
-    snapshot::restore(&store, &manifest, &out, &cfg.cache_dir()).await.unwrap();
+    snapshot::restore(&store, &snap, &out).await.unwrap();
     assert_eq!(fs::read_to_string(out.join("notes.md")).unwrap(), "agent notes");
     assert_eq!(fs::read_to_string(out.join("data/table.csv")).unwrap(), "a,b\n1,2\n");
     assert_eq!(fs::read_link(out.join("data/link")).unwrap().to_str(), Some("table.csv"));
@@ -214,6 +217,61 @@ async fn snapshot_roundtrip() {
     let notes = ino(vfs, "notes.md").await.unwrap();
     vfs.write(notes, 0, b"AGENT").await.unwrap();
     assert_eq!(read(vfs, "notes.md").await, "AGENT notes");
+}
+
+fn count_files(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| if p.is_dir() { count_files(&p) } else { 1 })
+        .sum()
+}
+
+#[tokio::test]
+async fn chunked_snapshots_replicate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("afs.yaml");
+    let mut x = 1u64;
+    let big: Vec<u8> = (0..3 << 20)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let (id1, id2) = {
+        let ws = setup(tmp.path(), "store: [snaps-a, snaps-b]").await;
+        let vfs = &ws.vfs;
+        let f = vfs.create(ROOT_INO, "big.bin", 0o644, true).await.unwrap();
+        vfs.write(f.ino, 0, &big).await.unwrap();
+        let id1 = ws.snapshot(None).await.unwrap().summary.id;
+        let before = count_files(&tmp.path().join("snaps-a/blobs"));
+        // A small edit re-uploads only the chunks around it.
+        vfs.write(f.ino, 100, b"edit").await.unwrap();
+        let id2 = ws.snapshot(None).await.unwrap().summary.id;
+        let added = count_files(&tmp.path().join("snaps-a/blobs")) - before;
+        assert!(added < 10, "{added} new blobs for a 4-byte edit");
+        (id1, id2)
+    };
+    // Every blob is in both stores.
+    assert_eq!(count_files(&tmp.path().join("snaps-a")), count_files(&tmp.path().join("snaps-b")));
+
+    // With one replica gone (and a cold cache), reads fall back to the other.
+    fs::remove_dir_all(tmp.path().join("snaps-a/blobs")).unwrap();
+    fs::remove_dir_all(tmp.path().join("state/cache/blobs")).unwrap();
+    let ws = Workspace::open(Config::load(&cfg_path).unwrap(), Some(&id2), true).await.unwrap();
+    let f = ino(&ws.vfs, "big.bin").await.unwrap();
+    let mid = ws.vfs.read(f, 1_500_000, 100_000).await.unwrap();
+    assert_eq!(mid, big[1_500_000..1_600_000]);
+    assert_eq!(ws.vfs.read(f, 96, 12).await.unwrap(), [&big[96..100], &b"edit"[..], &big[104..108]].concat());
+    drop(ws);
+
+    let cfg = Config::load(&cfg_path).unwrap();
+    let store = Store::open(&cfg.snapshot_store(), &cfg.cache_dir()).unwrap();
+    let out = tmp.path().join("restored");
+    snapshot::restore(&store, &snapshot::find(&store, &id1).await.unwrap(), &out).await.unwrap();
+    assert!(fs::read(out.join("big.bin")).unwrap() == big);
 }
 
 #[tokio::test]

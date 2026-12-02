@@ -12,8 +12,9 @@ host:
   cache_dir: /var/cache/afs
 
 snapshots:
-  # Where snapshots go: gs://bucket/prefix, file:///path, or a local path
-  # (default: <host.state_dir>/snapshots).
+  # Where snapshot blobs go: gs://bucket/prefix, s3://bucket/prefix,
+  # file:///path, or a local path (default: <host.state_dir>/snapshots).
+  # A list replicates to every store, e.g. [gs://a/afs, s3://b/afs].
   store: gs://my-bucket/afs-snapshots
   # Mounts left out of snapshots, e.g. large datasets that don't change.
   exclude: [/data]

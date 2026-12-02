@@ -44,12 +44,29 @@ pub struct HostConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotsConfig {
-    /// `gs://bucket/prefix`, `file:///path`, or a local path
-    /// (default: `<host.state_dir>/snapshots`).
-    pub store: Option<String>,
+    /// Where snapshot blobs go: `gs://bucket/prefix`, `s3://bucket/prefix`,
+    /// `file:///path`, or a local path; or a list of these to replicate to
+    /// all of them (default: `<host.state_dir>/snapshots`).
+    pub store: Option<Stores>,
     /// Mount paths whose content is left out of snapshots.
     #[serde(default)]
     pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Stores {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Stores {
+    fn urls_mut(&mut self) -> &mut [String] {
+        match self {
+            Stores::One(s) => std::slice::from_mut(s),
+            Stores::Many(v) => v,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,9 +162,17 @@ impl Config {
         cfg.host.state_dir = expand(&cfg.host.state_dir, &base);
         cfg.host.cache_dir = cfg.host.cache_dir.map(|p| expand(&p, &base));
         cfg.mountpoint = expand(&cfg.mountpoint, &base);
-        if let Some(s) = &cfg.snapshots.store {
-            if !s.contains("://") {
-                cfg.snapshots.store = Some(expand(Path::new(s), &base).to_string_lossy().into_owned());
+        if let Some(stores) = &mut cfg.snapshots.store {
+            let urls = stores.urls_mut();
+            if urls.is_empty() {
+                bail!("snapshots.store: list at least one store");
+            }
+            for s in urls {
+                if !s.contains("://") {
+                    *s = expand(Path::new(s), &base).to_string_lossy().into_owned();
+                } else if !["gs://", "s3://", "file://"].iter().any(|p| s.starts_with(p)) {
+                    bail!("snapshots.store: unsupported store {s:?} (expected gs://, s3://, file://, or a path)");
+                }
             }
         }
         for m in &mut cfg.mounts {
@@ -201,11 +226,13 @@ impl Config {
         self.snapshots.exclude.iter().any(|p| p == path)
     }
 
-    pub fn snapshot_store(&self) -> String {
-        self.snapshots
-            .store
-            .clone()
-            .unwrap_or_else(|| self.host.state_dir.join("snapshots").to_string_lossy().into_owned())
+    /// The snapshot store URLs; blobs are replicated to all of them.
+    pub fn snapshot_store(&self) -> Vec<String> {
+        match &self.snapshots.store {
+            Some(Stores::One(s)) => vec![s.clone()],
+            Some(Stores::Many(v)) => v.clone(),
+            None => vec![self.host.state_dir.join("snapshots").to_string_lossy().into_owned()],
+        }
     }
 
     pub fn control_socket(&self) -> PathBuf {
