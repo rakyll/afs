@@ -135,6 +135,24 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+async fn shutdown_signal() -> anyhow::Result<()> {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r?,
+        _ = sigterm.recv() => {}
+    }
+    Ok(())
+}
+
+fn mount_export(mp: &std::path::Path, cmd: &[String]) -> anyhow::Result<()> {
+    std::fs::create_dir_all(mp).with_context(|| format!("creating {}", mp.display()))?;
+    let status = Command::new(&cmd[0]).args(&cmd[1..]).status()?;
+    if !status.success() {
+        bail!("{} failed: {status}", cmd.join(" "));
+    }
+    Ok(())
+}
+
 async fn serve(
     config: Config,
     mount: bool,
@@ -145,34 +163,49 @@ async fn serve(
     for m in ws.vfs.mounts() {
         tracing::info!("mount /{} <- {}", m.path, m.overlay.describe());
     }
-    let control = tokio::spawn(control::serve(ws.clone()));
     let mp = ws.config.mountpoint.clone();
-
     let listener = afs::nfs::serve(ws.vfs.clone(), &ws.config.nfs.listen).await?;
     let cmd = afs::nfs::mount_command(&ws.config.nfs.listen, &mp, ws.config.nfs.actimeo);
     tracing::info!("NFS server listening on {}", ws.config.nfs.listen);
-    let server = tokio::spawn(afs::nfs::run(listener));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut control = tokio::spawn(control::serve(ws.clone(), shutdown_rx));
+    let mut server = tokio::spawn(afs::nfs::run(listener));
     if mount {
-        std::fs::create_dir_all(&mp).with_context(|| format!("creating {}", mp.display()))?;
-        let status = Command::new(&cmd[0]).args(&cmd[1..]).status()?;
-        if !status.success() {
-            bail!("{} failed: {status}", cmd.join(" "));
+        if let Err(e) = mount_export(&mp, &cmd) {
+            let _ = shutdown_tx.send(true);
+            let _ = control.await;
+            server.abort();
+            return Err(e);
         }
         tracing::info!("mounted at {}", mp.display());
     } else {
         tracing::info!("mount with: {}", cmd.join(" "));
     }
-    tokio::select! {
-        r = server => r??,
-        r = control => r??,
-        _ = tokio::signal::ctrl_c() => {}
+    let mut control_done = false;
+    let res = tokio::select! {
+        r = &mut server => r.map_err(anyhow::Error::from).and_then(|r| r),
+        r = &mut control => {
+            control_done = true;
+            r.map_err(anyhow::Error::from).and_then(|r| r)
+        }
+        r = shutdown_signal() => r,
+    };
+    let _ = shutdown_tx.send(true);
+    if !control_done {
+        let _ = control.await;
     }
     if mount {
-        let _ = Command::new("umount").arg(&mp).status();
+        match Command::new("umount").arg(&mp).status() {
+            Ok(s) if s.success() => {}
+            Ok(s) => tracing::warn!("umount {} failed: {s}", mp.display()),
+            Err(e) => tracing::warn!("umount {} failed: {e}", mp.display()),
+        }
     }
+    server.abort();
     let _ = std::fs::remove_file(ws.config.control_socket());
     tracing::info!("stopped");
-    Ok(())
+    res
 }
 
 /// Formats unix seconds as `YYYY-MM-DD HH:MM UTC`.

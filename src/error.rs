@@ -22,6 +22,7 @@ impl Errno {
     pub const NOTSUP: Errno = Errno(libc::ENOTSUP);
     pub const NAMETOOLONG: Errno = Errno(libc::ENAMETOOLONG);
     pub const PERM: Errno = Errno(libc::EPERM);
+    pub const STALE: Errno = Errno(libc::ESTALE);
 }
 
 impl fmt::Debug for Errno {

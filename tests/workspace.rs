@@ -5,6 +5,7 @@ use std::process::Command;
 use afs::blob::Store;
 use afs::config::Config;
 use afs::error::Errno;
+use afs::overlay::SetAttr;
 use afs::snapshot;
 use afs::vfs::{Vfs, ROOT_INO};
 use afs::workspace::Workspace;
@@ -356,4 +357,67 @@ fn local_sources_are_rejected() {
     fs::write(&path, "host:\n  state_dir: s\nmounts:\n  - path: /\n    source: /opt/tools\n").unwrap();
     let err = Config::load(&path).unwrap_err().to_string();
     assert!(err.contains("unsupported source"), "{err}");
+}
+
+#[tokio::test]
+async fn from_snapshot_ignores_mount_stubs_but_catches_submount_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("afs.yaml");
+    // Open with submounts (creates stub dirs in _root) and take a snapshot without any writes.
+    let id = {
+        let ws = setup(tmp.path(), "store: snaps").await;
+        ws.snapshot(None).await.unwrap().summary.id
+    };
+
+    // No user writes were made: booting from the snapshot should succeed without --reset.
+    {
+        let ws = Workspace::open(Config::load(&cfg_path).unwrap(), Some(&id), false).await.unwrap();
+        assert_eq!(read(&ws.vfs, "README").await, "base readme");
+        assert_eq!(read(&ws.vfs, "data/table.csv").await, "a,b\n1,2\n");
+    }
+
+    // Reopen live and modify only a replaced submount (/data), leaving _root untouched.
+    {
+        let ws = Workspace::open(Config::load(&cfg_path).unwrap(), None, false).await.unwrap();
+        let table = ino(&ws.vfs, "data/table.csv").await.unwrap();
+        ws.vfs.write(table, 0, b"X").await.unwrap();
+    }
+    assert!(Workspace::open(Config::load(&cfg_path).unwrap(), Some(&id), false).await.is_err());
+    let ws = Workspace::open(Config::load(&cfg_path).unwrap(), Some(&id), true).await.unwrap();
+    assert_eq!(read(&ws.vfs, "data/table.csv").await, "a,b\n1,2\n");
+}
+
+#[tokio::test]
+async fn symlinks_stale_inodes_and_overwrite_renames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = setup(tmp.path(), "").await;
+    let vfs = &ws.vfs;
+
+    // Operations on symlinks never follow into the target.
+    let link = vfs.symlink(ROOT_INO, "link", "README").await.unwrap();
+    assert_eq!(
+        vfs.setattr(link.ino, SetAttr { mode: Some(0o777), ..Default::default() }).await.unwrap_err(),
+        Errno::NOTSUP
+    );
+    assert_eq!(
+        vfs.setattr(link.ino, SetAttr { size: Some(0), ..Default::default() }).await.unwrap_err(),
+        Errno::INVAL
+    );
+    assert_eq!(vfs.write(link.ino, 0, b"nope").await.unwrap_err(), Errno::INVAL);
+    assert_eq!(vfs.read(link.ino, 0, 16).await.unwrap_err(), Errno::INVAL);
+    assert_eq!(read(vfs, "README").await, "base readme");
+
+    // Removed inodes report ESTALE.
+    vfs.remove(ROOT_INO, "link", false).await.unwrap();
+    assert_eq!(vfs.getattr(link.ino).await.unwrap_err(), Errno::STALE);
+
+    // Renaming over an existing file or empty directory replaces it cleanly.
+    let f = vfs.create(ROOT_INO, "new.txt", 0o644, true).await.unwrap();
+    vfs.write(f.ino, 0, b"replacement").await.unwrap();
+    vfs.rename(ROOT_INO, "new.txt", ROOT_INO, "README").await.unwrap();
+    assert_eq!(read(vfs, "README").await, "replacement");
+
+    vfs.mkdir(ROOT_INO, "empty_dst", 0o755).await.unwrap();
+    vfs.rename(ROOT_INO, "src", ROOT_INO, "empty_dst").await.unwrap();
+    assert_eq!(names(vfs, "empty_dst").await, ["lib.rs", "main.rs"]);
 }

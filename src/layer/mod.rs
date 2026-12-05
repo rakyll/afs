@@ -1,8 +1,8 @@
 //! Read-only data sources ("lower layers") that an overlay mount is built on.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -113,7 +113,7 @@ pub trait Lower: Send + Sync {
 
 /// Reads up to `len` bytes at `offset` from a local file.
 pub fn pread(path: &Path, offset: u64, len: u32) -> FsResult<Vec<u8>> {
-    let f = File::open(path)?;
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
     let mut buf = vec![0u8; len as usize];
     let mut filled = 0;
     while filled < buf.len() {

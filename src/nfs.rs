@@ -71,6 +71,7 @@ fn err(e: Errno) -> nfsstat3 {
         libc::EACCES | libc::EBUSY => nfsstat3::NFS3ERR_ACCES,
         libc::ENOSPC => nfsstat3::NFS3ERR_NOSPC,
         libc::ENOTSUP => nfsstat3::NFS3ERR_NOTSUPP,
+        libc::ESTALE => nfsstat3::NFS3ERR_STALE,
         _ => nfsstat3::NFS3ERR_IO,
     }
 }

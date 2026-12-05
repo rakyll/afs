@@ -7,6 +7,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::snapshot::Summary;
 use crate::workspace::Workspace;
@@ -26,25 +28,51 @@ pub enum Response {
     Error { message: String },
 }
 
-pub async fn serve(ws: Arc<Workspace>) -> anyhow::Result<()> {
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+pub async fn serve(ws: Arc<Workspace>, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
     let path = ws.config.control_socket();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
+    let mut active = JoinSet::new();
     loop {
-        let (stream, _) = listener.accept().await?;
-        let ws = ws.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle(ws, stream).await {
-                tracing::warn!("control connection: {e:#}");
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown) => break,
+            res = listener.accept() => {
+                let (stream, _) = res?;
+                let ws = ws.clone();
+                let shutdown = shutdown.clone();
+                active.spawn(async move {
+                    if let Err(e) = handle(ws, stream, shutdown).await {
+                        tracing::warn!("control connection: {e:#}");
+                    }
+                });
             }
-        });
+            Some(_) = active.join_next(), if !active.is_empty() => {}
+        }
     }
+    let _ = std::fs::remove_file(&path);
+    while active.join_next().await.is_some() {}
+    Ok(())
 }
 
-async fn handle(ws: Arc<Workspace>, stream: UnixStream) -> anyhow::Result<()> {
+async fn handle(
+    ws: Arc<Workspace>,
+    stream: UnixStream,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let line = tokio::select! {
+            _ = wait_shutdown(&mut shutdown) => break,
+            res = lines.next_line() => match res? {
+                Some(l) => l,
+                None => break,
+            },
+        };
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(Request::Snapshot { label }) => match ws.snapshot(label).await {
                 Ok(m) => Response::Snapshot { summary: m.summary },

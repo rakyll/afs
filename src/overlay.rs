@@ -168,7 +168,10 @@ impl Overlay {
 
     pub async fn read(&self, rel: &str, offset: u64, len: u32) -> FsResult<Vec<u8>> {
         let up = self.up(rel);
-        if exists(&up) {
+        if let Some(m) = lstat(&up)? {
+            if m.file_type().is_symlink() {
+                return Err(Errno::INVAL);
+            }
             return pread(&up, offset, len);
         }
         match &self.lower {
@@ -307,21 +310,34 @@ impl Overlay {
 
     pub async fn write(&self, rel: &str, offset: u64, data: &[u8]) -> FsResult<()> {
         self.writable()?;
+        let attr = self.stat(rel).await?.ok_or(Errno::NOENT)?;
+        if attr.kind != Kind::File {
+            return Err(if attr.is_dir() { Errno::ISDIR } else { Errno::INVAL });
+        }
         self.copy_up(rel).await?;
-        let f = OpenOptions::new().write(true).open(self.up(rel))?;
+        let f = OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(self.up(rel))?;
         f.write_all_at(data, offset)?;
         Ok(())
     }
 
     pub async fn setattr(&self, rel: &str, set: SetAttr) -> FsResult<()> {
         self.writable()?;
+        let attr = self.stat(rel).await?.ok_or(Errno::NOENT)?;
+        if attr.kind == Kind::Symlink {
+            if set.mode.is_some() {
+                return Err(Errno::NOTSUP);
+            }
+            if set.size.is_some() {
+                return Err(Errno::INVAL);
+            }
+        }
         self.copy_up(rel).await?;
         let up = self.up(rel);
         if let Some(mode) = set.mode {
             fs::set_permissions(&up, fs::Permissions::from_mode(mode & 0o7777))?;
         }
         if let Some(size) = set.size {
-            OpenOptions::new().write(true).open(&up)?.set_len(size)?;
+            OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(&up)?.set_len(size)?;
         }
         if set.atime.is_some() || set.mtime.is_some() {
             let m = fs::symlink_metadata(&up)?;
@@ -363,34 +379,42 @@ impl Overlay {
         self.writable()?;
         check_name(split(to).1)?;
         let src = self.stat(from).await?.ok_or(Errno::NOENT)?;
-        if let Some(dst) = self.stat(to).await? {
+        let dst = self.stat(to).await?;
+        if let Some(dst) = dst {
             match (src.is_dir(), dst.is_dir()) {
                 (true, false) => return Err(Errno::NOTDIR),
                 (false, true) => return Err(Errno::ISDIR),
                 (true, true) if !self.list(to).await?.is_empty() => return Err(Errno::NOTEMPTY),
                 _ => {}
             }
-            self.remove(to, dst.is_dir()).await?;
         }
         let from_in_lower = self.lower_stat(from).await?.is_some();
 
         // Directories are copied up in full so the rename is a plain upper
         // rename (overlayfs would return EXDEV here; agents rarely handle that).
+        // Do all copy-ups before touching `to` so a failed copy-up leaves it intact.
         if src.is_dir() {
             self.copy_up_tree(from).await?;
         } else {
             self.copy_up(from).await?;
         }
         self.copy_up_dirs(split(to).0).await?;
-        let wh = self.whiteout_path(to);
-        if exists(&wh) {
-            fs::remove_file(&wh)?;
+        if dst.is_some_and(|d| d.is_dir()) {
+            let up_to = self.up(to);
+            if exists(&up_to) {
+                // Only overlay metadata can remain inside an empty merged directory.
+                fs::remove_dir_all(&up_to)?;
+            }
         }
         fs::rename(self.up(from), self.up(to))?;
         if src.is_dir() {
             // The moved directory now holds its complete content; hide anything
             // the lower layer has at the destination.
             fs::File::create(self.up(to).join(OPAQUE))?;
+        }
+        let wh = self.whiteout_path(to);
+        if exists(&wh) {
+            fs::remove_file(&wh)?;
         }
         if from_in_lower {
             fs::File::create(self.whiteout_path(from))?;
@@ -415,9 +439,5 @@ impl Overlay {
             }
         }
         Ok(())
-    }
-
-    pub fn is_upper_empty(&self) -> FsResult<bool> {
-        Ok(fs::read_dir(&self.upper)?.next().is_none())
     }
 }

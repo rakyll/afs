@@ -185,7 +185,7 @@ impl Vfs {
     // ---- Inode-based API used by the NFS frontend.
 
     fn path_of(&self, ino: u64) -> FsResult<String> {
-        self.inodes.lock().by_ino.get(&ino).cloned().ok_or(Errno::NOENT)
+        self.inodes.lock().by_ino.get(&ino).cloned().ok_or(Errno::STALE)
     }
 
     fn with_ino(&self, path: &str, mut attr: Attr) -> Attr {

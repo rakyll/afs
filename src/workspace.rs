@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::fs::File;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +13,7 @@ use crate::layer::gcs::GcsLower;
 use crate::layer::git::{self, GitSource};
 use crate::layer::inline::{self, InlineLower};
 use crate::layer::snapshot::SnapshotLower;
-use crate::layer::Lower;
+use crate::layer::{join, split, Lower};
 use crate::overlay::Overlay;
 use crate::snapshot::{self, Snapshot};
 use crate::vfs::{Mount, Vfs};
@@ -31,6 +33,64 @@ fn upper_key(path: &str) -> String {
     } else {
         format!("m_{}", path.replace('/', "__"))
     }
+}
+
+/// For each mount, the stub directory paths (relative to that mount) that
+/// `Vfs::new` creates in its upper layer to make child mount points visible.
+fn mount_stubs(mount_paths: &[&str]) -> Vec<HashSet<String>> {
+    let mut out = vec![HashSet::new(); mount_paths.len()];
+    for &p in mount_paths {
+        if p.is_empty() {
+            continue;
+        }
+        let parent = mount_paths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| {
+                if m == p {
+                    return None;
+                }
+                let rel = if m.is_empty() {
+                    Some(p)
+                } else {
+                    p.strip_prefix(m).and_then(|r| r.strip_prefix('/'))
+                };
+                rel.map(|r| (i, m.len(), r))
+            })
+            .max_by_key(|(_, len, _)| *len);
+        if let Some((i, _, mut rel)) = parent {
+            while !rel.is_empty() {
+                out[i].insert(rel.to_string());
+                rel = split(rel).0;
+            }
+        }
+    }
+    out
+}
+
+/// Returns whether `dir` contains anything other than empty stub directories
+/// listed in `stubs` (paths relative to `dir`).
+fn has_changes(dir: &Path, rel: &str, stubs: &HashSet<String>) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            return Ok(true);
+        };
+        let child = join(rel, &name);
+        if entry.file_type()?.is_dir() && stubs.contains(&child) {
+            if has_changes(&entry.path(), &child, stubs)? {
+                return Ok(true);
+            }
+        } else {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn open_lower(src: &str, mc: &MountConfig, cfg: &Config, store: &Arc<Store>) -> anyhow::Result<Arc<dyn Lower>> {
@@ -91,6 +151,26 @@ impl Workspace {
         }
 
         let mount_paths: Vec<&str> = mcs.iter().map(|m| m.path.as_str()).collect();
+        if base.is_some() {
+            let stubs = mount_stubs(&mount_paths);
+            let mut stale_uppers = Vec::new();
+            for (mc, stub) in mcs.iter().zip(stubs.iter()) {
+                if mc.path.is_empty() || !config.snapshot_excluded(&mc.path) {
+                    let dir = uppers.join(upper_key(&mc.path));
+                    if has_changes(&dir, "", stub)? {
+                        bail!("workspace has local changes; pass --reset to discard them and boot from the snapshot");
+                    }
+                    stale_uppers.push(dir);
+                }
+            }
+            // Clear leftover empty mount-point stub dirs from replaced mounts so
+            // they don't shadow snapshot metadata or linger as phantom dirs.
+            for dir in stale_uppers {
+                if dir.exists() {
+                    std::fs::remove_dir_all(&dir)?;
+                }
+            }
+        }
         let mut inline = inline::assign(&mount_paths, config.files.iter().map(|f| (f.path.as_str(), f.content.as_str())));
 
         let mut mounts = Vec::new();
@@ -114,9 +194,6 @@ impl Workspace {
                 lower = Some(Arc::new(InlineLower::new(lower, std::mem::take(files))));
             }
             let overlay = Overlay::new(uppers.join(upper_key(&mc.path)), lower, mc.mode == Mode::Ro)?;
-            if is_root && base.is_some() && !overlay.is_upper_empty()? {
-                bail!("workspace has local changes; pass --reset to discard them and boot from the snapshot");
-            }
             mounts.push(Mount { path: mc.path.clone(), overlay, snapshot });
         }
 
