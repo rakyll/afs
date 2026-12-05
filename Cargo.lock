@@ -15,7 +15,6 @@ dependencies = [
  "fs4",
  "futures",
  "libc",
- "nfs3_client",
  "nfsserve",
  "object_store",
  "parking_lot",
@@ -1114,37 +1113,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nfs3_client"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8593f463c9e625d916cf65fbb40a3f12b111b657e5e10c61aa45329a880d845"
-dependencies = [
- "nfs3_types",
- "rand 0.9.5",
- "tokio",
-]
-
-[[package]]
-name = "nfs3_macros"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abcb08aad2dd6cc7f34abb2443089021675f72f1c0594f8795d9b8d47aed48b6"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "nfs3_types"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09a82d4a398db3d7238878fb3dd9c30fc4bcb3953a00db24998237e824efdce9"
-dependencies = [
- "nfs3_macros",
 ]
 
 [[package]]

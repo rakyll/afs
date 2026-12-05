@@ -109,7 +109,8 @@ pub async fn entry(store: &Store, r: &BlobRef) -> anyhow::Result<Entry> {
             (common, node)
         }
         Schema::Symlink { common, symlink_target } => {
-            (common.clone(), Node::Symlink { mtime: common.mtime(), target: symlink_target })
+            let node = Node::Symlink { mtime: common.mtime(), target: symlink_target };
+            (common, node)
         }
         _ => bail!("blob {r} is not a file, directory, or symlink"),
     };

@@ -113,6 +113,17 @@ impl GcsLower {
         Ok(self.listing(parent).await?.get(name).cloned())
     }
 
+    async fn download(&self, key: &str, tmp: &Path, local: &Path) -> FsResult<()> {
+        let mut out = std::fs::File::create(tmp)?;
+        let mut stream = self.store.get(&ObjPath::from(key)).await?.into_stream();
+        while let Some(chunk) = stream.next().await {
+            out.write_all(&chunk?)?;
+        }
+        out.sync_all()?;
+        std::fs::rename(tmp, local)?;
+        Ok(())
+    }
+
     /// Downloads the object (once) into the shared cache and returns its local path.
     async fn cached(&self, path: &str) -> FsResult<PathBuf> {
         let entry = self.entry(path).await?.ok_or(Errno::NOENT)?;
@@ -138,14 +149,12 @@ impl GcsLower {
         }
         tracing::debug!("downloading gs://{}/{key}", self.bucket);
         let tmp = local.with_extension(format!("tmp.{}", std::process::id()));
-        let mut out = std::fs::File::create(&tmp)?;
-        let mut stream = self.store.get(&ObjPath::from(key.as_str())).await?.into_stream();
-        while let Some(chunk) = stream.next().await {
-            out.write_all(&chunk?)?;
+        let res = self.download(&key, &tmp, &local).await;
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        out.sync_all()?;
-        std::fs::rename(&tmp, &local)?;
         self.downloads.lock().remove(&local);
+        res?;
         Ok(local)
     }
 }

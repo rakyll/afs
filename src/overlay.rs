@@ -73,10 +73,6 @@ impl Overlay {
         format!("{lower} ({})", if self.read_only { "ro" } else { "rw" })
     }
 
-    pub fn upper_dir(&self) -> &std::path::Path {
-        &self.upper
-    }
-
     fn up(&self, rel: &str) -> PathBuf {
         if rel.is_empty() {
             self.upper.clone()

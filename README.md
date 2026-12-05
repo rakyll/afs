@@ -94,10 +94,10 @@ afs serve --listen 0.0.0.0:11111
 #   Linux: mount -t nfs -o vers=3,tcp,nolock,port=11111,mountport=11111 host:/ /workspace
 ```
 
-afs reads its config from `afs.yaml` in the current directory, or from the
-file passed with `-c/--config`. See [`afs.example.yaml`](afs.example.yaml) for
-every option. The workspace root is an empty, writable directory unless a
-mount with `path: /` gives it a source.
+afs reads its config from `afs.yaml` in the current directory, from
+`AFS_CONFIG`, or from the file passed with `-c/--config`. See
+[`afs.example.yaml`](afs.example.yaml) for every option. The workspace root is
+an empty, writable directory unless a mount with `path: /` gives it a source.
 
 `files` adds files with inline content, such as agent instructions. Each one
 is layered over the mount that holds it and wins over that mount's source.
@@ -211,7 +211,7 @@ Git uses your normal git configuration (SSH keys, credential helpers).
   serving from a separate machine, or adding a FUSE frontend.
 - **Security.** NFSv3 has no authentication. Bind to `127.0.0.1` unless the
   network is trusted.
-- **Shared caches.** Git clones are refreshed only when `update = true`, at
+- **Shared caches.** Git clones are refreshed only when `update: true`, at
   startup. Changing a shared source changes what every workspace sees for
   files it hasn't modified.
 

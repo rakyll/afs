@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use fs4::fs_std::FileExt;
 
+use crate::blob::Store;
 use crate::config::{Config, Mode, MountConfig};
 use crate::layer::gcs::GcsLower;
 use crate::layer::git::{self, GitSource};
@@ -12,7 +13,6 @@ use crate::layer::inline::{self, InlineLower};
 use crate::layer::snapshot::SnapshotLower;
 use crate::layer::Lower;
 use crate::overlay::Overlay;
-use crate::blob::Store;
 use crate::snapshot::{self, Snapshot};
 use crate::vfs::{Mount, Vfs};
 
