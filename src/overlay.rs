@@ -6,14 +6,13 @@
 //! - `.wh..wh..opq` in a directory hides *all* lower entries below it
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, FileTimes, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use filetime::FileTime;
 
 use crate::error::{Errno, FsResult};
 use crate::layer::{join, pread, split, Attr, Kind, Lower};
@@ -217,7 +216,7 @@ impl Overlay {
                 return Err(Errno::NOTDIR);
             }
             DirBuilder::new().mode(attr.mode).create(&up)?;
-            let _ = filetime::set_file_mtime(&up, FileTime::from_system_time(attr.mtime));
+            let _ = fs::set_times(&up, FileTimes::new().set_modified(attr.mtime));
         }
         Ok(())
     }
@@ -245,7 +244,7 @@ impl Overlay {
             }
         }
         if attr.kind != Kind::Symlink {
-            let _ = filetime::set_file_mtime(&up, FileTime::from_system_time(attr.mtime));
+            let _ = fs::set_times(&up, FileTimes::new().set_modified(attr.mtime));
         }
         Ok(())
     }
@@ -340,10 +339,15 @@ impl Overlay {
             OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(&up)?.set_len(size)?;
         }
         if set.atime.is_some() || set.mtime.is_some() {
-            let m = fs::symlink_metadata(&up)?;
-            let atime = set.atime.map(FileTime::from_system_time).unwrap_or_else(|| FileTime::from_last_access_time(&m));
-            let mtime = set.mtime.map(FileTime::from_system_time).unwrap_or_else(|| FileTime::from_last_modification_time(&m));
-            filetime::set_symlink_file_times(&up, atime, mtime)?;
+            // A time that isn't set here is left unchanged.
+            let mut times = FileTimes::new();
+            if let Some(t) = set.atime {
+                times = times.set_accessed(t);
+            }
+            if let Some(t) = set.mtime {
+                times = times.set_modified(t);
+            }
+            fs::set_times_nofollow(&up, times)?;
         }
         Ok(())
     }

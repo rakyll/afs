@@ -14,7 +14,7 @@ pub struct Config {
     #[serde(default)]
     pub snapshots: SnapshotsConfig,
     #[serde(default)]
-    pub nfs: NfsConfig,
+    pub fuse: FuseConfig,
     #[serde(default)]
     pub mounts: Vec<MountConfig>,
     /// Files whose content is given inline, layered over the mounts' sources.
@@ -69,23 +69,14 @@ impl Stores {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NfsConfig {
-    /// Use 0.0.0.0:<port> to share the workspace with other hosts. NFSv3 has
-    /// no authentication: only do that on a trusted network.
-    #[serde(default = "default_listen")]
-    pub listen: String,
-    /// Client attribute cache timeout used by `--mount`. Lower values make
-    /// writes from other clients visible sooner.
-    #[serde(default = "default_actimeo")]
-    pub actimeo: u32,
-}
-
-impl Default for NfsConfig {
-    fn default() -> Self {
-        NfsConfig { listen: default_listen(), actimeo: default_actimeo() }
-    }
+pub struct FuseConfig {
+    /// Linux only. Let users other than the one running afs access the mount
+    /// (e.g. to bind it into a container). Non-root users also need
+    /// `user_allow_other` in /etc/fuse.conf.
+    #[serde(default)]
+    pub allow_other: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -118,12 +109,6 @@ pub struct MountConfig {
 
 fn default_mountpoint() -> PathBuf {
     PathBuf::from("/workspace")
-}
-fn default_listen() -> String {
-    "127.0.0.1:11111".into()
-}
-fn default_actimeo() -> u32 {
-    1
 }
 
 fn expand(p: &Path, base: &Path) -> PathBuf {

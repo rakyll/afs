@@ -1,9 +1,8 @@
 //! The workspace namespace: overlay mounts composed at paths, plus an inode
 //! table so path-based overlays can be served over inode-based protocols.
 //!
-//! One `Vfs` is the single source of truth for a workspace. Every client that
-//! mounts it over NFS, locally or over the network, sees the same state, which is
-//! what makes mounts shareable read-write.
+//! One `Vfs` is the single source of truth for a workspace: every process that
+//! uses the mount sees the same state.
 
 use std::collections::HashMap;
 
@@ -15,6 +14,10 @@ use crate::layer::{join, split, Attr};
 use crate::overlay::{check_name, Overlay, SetAttr};
 
 pub const ROOT_INO: u64 = 1;
+
+/// Prefix of the names the FUSE frontend gives files that were unlinked while
+/// still open. They are hidden from directory listings and snapshots.
+pub const HIDDEN_PREFIX: &str = ".afs-hidden-";
 
 pub struct Mount {
     /// Path relative to the workspace root; "" is the root mount.
@@ -59,7 +62,7 @@ impl Inodes {
     }
 
     /// Drops `path` and everything below it, so a new entry created at the same
-    /// path gets a fresh inode (and stale NFS handles don't alias it).
+    /// path gets a fresh inode (and stale handles don't alias it).
     fn forget(&mut self, path: &str) {
         for p in self.descendants(path) {
             if let Some(ino) = self.by_path.remove(&p) {
@@ -182,7 +185,7 @@ impl Vfs {
         m.overlay.readlink(&rel).await
     }
 
-    // ---- Inode-based API used by the NFS frontend.
+    // ---- Inode-based API used by the frontends.
 
     fn path_of(&self, ino: u64) -> FsResult<String> {
         self.inodes.lock().by_ino.get(&ino).cloned().ok_or(Errno::STALE)
@@ -287,7 +290,7 @@ impl Vfs {
     }
 
     /// Creates a regular file. With `exclusive == false`, an existing file is
-    /// returned as-is (NFS UNCHECKED semantics).
+    /// returned as-is.
     pub async fn create(&self, parent: u64, name: &str, mode: u32, exclusive: bool) -> FsResult<Attr> {
         let _g = self.lock.write().await;
         check_name(name)?;

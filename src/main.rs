@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
@@ -10,6 +9,11 @@ use afs::config::Config;
 use afs::control::{self, Request, Response};
 use afs::snapshot;
 use afs::workspace::Workspace;
+
+#[cfg(target_os = "linux")]
+use afs::fuse as frontend;
+#[cfg(not(target_os = "linux"))]
+use afs::nfs as frontend;
 
 #[derive(Parser)]
 #[command(name = "afs", version, about = "Overlay filesystem for agent workspaces")]
@@ -23,17 +27,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Serve the workspace over NFS (runs until Ctrl-C).
+    /// Mount the workspace (runs until Ctrl-C).
     Serve {
         /// Override the configured mountpoint.
         #[arg(long)]
         mountpoint: Option<PathBuf>,
-        /// Override the NFS listen address (host:port).
-        #[arg(long)]
-        listen: Option<String>,
-        /// Also mount the export at the mountpoint (needs mount privileges).
-        #[arg(long)]
-        mount: bool,
         /// Boot the workspace from a snapshot instead of the configured sources.
         #[arg(long)]
         from_snapshot: Option<String>,
@@ -76,14 +74,11 @@ async fn main() -> anyhow::Result<()> {
     let mut config = Config::load(&cli.config)?;
 
     match cli.cmd {
-        Cmd::Serve { mountpoint, listen, mount, from_snapshot, reset } => {
+        Cmd::Serve { mountpoint, from_snapshot, reset } => {
             if let Some(mp) = mountpoint {
                 config.mountpoint = mp;
             }
-            if let Some(l) = listen {
-                config.nfs.listen = l;
-            }
-            serve(config, mount, from_snapshot.as_deref(), reset).await
+            serve(config, from_snapshot.as_deref(), reset).await
         }
         Cmd::Status => match control::request(&config.control_socket(), &Request::Status).await? {
             Some(Response::Status { mountpoint, mounts }) => {
@@ -144,47 +139,27 @@ async fn shutdown_signal() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn mount_export(mp: &std::path::Path, cmd: &[String]) -> anyhow::Result<()> {
-    std::fs::create_dir_all(mp).with_context(|| format!("creating {}", mp.display()))?;
-    let status = Command::new(&cmd[0]).args(&cmd[1..]).status()?;
-    if !status.success() {
-        bail!("{} failed: {status}", cmd.join(" "));
-    }
-    Ok(())
-}
-
-async fn serve(
-    config: Config,
-    mount: bool,
-    from_snapshot: Option<&str>,
-    reset: bool,
-) -> anyhow::Result<()> {
+async fn serve(config: Config, from_snapshot: Option<&str>, reset: bool) -> anyhow::Result<()> {
     let ws = Arc::new(Workspace::open(config, from_snapshot, reset).await?);
     for m in ws.vfs.mounts() {
         tracing::info!("mount /{} <- {}", m.path, m.overlay.describe());
     }
     let mp = ws.config.mountpoint.clone();
-    let listener = afs::nfs::serve(ws.vfs.clone(), &ws.config.nfs.listen).await?;
-    let cmd = afs::nfs::mount_command(&ws.config.nfs.listen, &mp, ws.config.nfs.actimeo);
-    tracing::info!("NFS server listening on {}", ws.config.nfs.listen);
+    std::fs::create_dir_all(&mp).with_context(|| format!("creating {}", mp.display()))?;
+    let mut mounted = frontend::mount(ws.vfs.clone(), &mp, &ws.config)
+        .await
+        .with_context(|| format!("mounting {}", mp.display()))?;
+    tracing::info!("mounted at {}", mp.display());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut control = tokio::spawn(control::serve(ws.clone(), shutdown_rx));
-    let mut server = tokio::spawn(afs::nfs::run(listener));
-    if mount {
-        if let Err(e) = mount_export(&mp, &cmd) {
-            let _ = shutdown_tx.send(true);
-            let _ = control.await;
-            server.abort();
-            return Err(e);
-        }
-        tracing::info!("mounted at {}", mp.display());
-    } else {
-        tracing::info!("mount with: {}", cmd.join(" "));
-    }
-    let mut control_done = false;
+    let (mut control_done, mut unmounted) = (false, false);
     let res = tokio::select! {
-        r = &mut server => r.map_err(anyhow::Error::from).and_then(|r| r),
+        // The frontend stopped: unmounted from outside (FUSE), or it failed.
+        r = mounted.wait() => {
+            unmounted = true;
+            r
+        }
         r = &mut control => {
             control_done = true;
             r.map_err(anyhow::Error::from).and_then(|r| r)
@@ -195,14 +170,11 @@ async fn serve(
     if !control_done {
         let _ = control.await;
     }
-    if mount {
-        match Command::new("umount").arg(&mp).status() {
-            Ok(s) if s.success() => {}
-            Ok(s) => tracing::warn!("umount {} failed: {s}", mp.display()),
-            Err(e) => tracing::warn!("umount {} failed: {e}", mp.display()),
+    if !unmounted {
+        if let Err(e) = mounted.unmount().await {
+            tracing::warn!("unmounting {}: {e:#}", mp.display());
         }
     }
-    server.abort();
     let _ = std::fs::remove_file(ws.config.control_socket());
     tracing::info!("stopped");
     res

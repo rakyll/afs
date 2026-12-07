@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A tour of afs: overlay mounts, copy-on-write, sharing, and snapshots.
+# A tour of afs: overlay mounts, copy-on-write, and snapshots.
 #
 # Usage: ./demo.sh
 #
@@ -8,16 +8,15 @@
 #   PAUSE=1                wait for Enter between steps
 #   KEEP=1                 keep the demo directory afterwards
 #
-# Mounting NFS may need sudo; the script uses it only for mount/umount.
+# Needs fuse3 on Linux. On macOS the terminal needs access to network volumes
+# (System Settings > Privacy & Security > Files and Folders). No root required.
 
 set -euo pipefail
 export PAGER=cat GIT_PAGER=cat  # never stop in a pager
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEMO="$(mktemp -d "${TMPDIR:-/tmp}/afs-demo.XXXXXX")"
-PORT=$((20000 + RANDOM % 20000))
 SERVER_PID=""
-MOUNTED=()
 
 step() { printf '\n\033[1;36m%s\033[0m\n' "$*"; }
 say()  { printf '\033[2m# %s\033[0m\n' "$*"; }
@@ -26,36 +25,16 @@ run()  { printf '\033[33m$\033[0m %s\n' "$*"; eval "$@"; }
 snap() { printf '\033[33m$\033[0m afs snapshot create -m "%s"\n' "$1" >&2; afs snapshot create -m "$1" | tee /dev/stderr; }
 pause() { if [[ "${PAUSE:-}" == 1 ]]; then read -r -p "[Enter] " _; fi; }
 
-mount_ws() {
-    local mp="$DEMO/$1" cmd
-    mkdir -p "$mp"
-    if [[ "$(uname)" == Darwin ]]; then
-        cmd=(mount_nfs -o "nolocks,vers=3,tcp,actimeo=1,port=$PORT,mountport=$PORT" 127.0.0.1:/ "$mp")
-    else
-        cmd=(mount -t nfs -o "vers=3,tcp,nolock,actimeo=1,port=$PORT,mountport=$PORT" 127.0.0.1:/ "$mp")
-    fi
-    "${cmd[@]}" 2>/dev/null || sudo "${cmd[@]}"
-    MOUNTED+=("$mp")
-}
-
-unmount_all() {
-    local mp
-    for mp in ${MOUNTED[@]+"${MOUNTED[@]}"}; do
-        umount "$mp" 2>/dev/null || umount -f "$mp" 2>/dev/null ||
-            sudo umount "$mp" 2>/dev/null || sudo umount -f "$mp" 2>/dev/null || true
-    done
-    MOUNTED=()
-}
-
 start_server() {
-    # Own process group: Ctrl-C must not kill the server before cleanup
-    # unmounts, or the unmount hangs on a dead NFS server.
+    # Own process group: Ctrl-C must reach the server through cleanup, which
+    # lets it unmount, not directly.
     set -m
-    afs serve --listen "127.0.0.1:$PORT" "$@" >>serve.log 2>&1 &
+    afs serve "$@" >>serve.log 2>&1 &
     SERVER_PID=$!
     set +m
+    # The control socket comes up once the workspace is mounted.
     for _ in $(seq 600); do
-        (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return
+        afs status >/dev/null 2>&1 && return
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.1
     done
@@ -65,7 +44,6 @@ start_server() {
 }
 
 stop_server() {
-    unmount_all
     if [[ -n "$SERVER_PID" ]]; then
         kill -INT "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
@@ -134,9 +112,8 @@ step "1. A workspace built from three repos"
 run "cat afs.yaml"
 pause
 
-step "2. Serve it over NFS and mount it"
+step "2. Mount it"
 start_server
-mount_ws workspace
 run "afs status"
 run "find workspace -not -path '*/.git*' | sort"
 if [[ -n "${AFS_DEMO_GCS:-}" ]]; then
@@ -169,16 +146,7 @@ run "git -C workspace/src/app status --short"
 run "git -C workspace/src/app diff --stat"
 pause
 
-step "7. A second client sees the same files"
-mount_ws client2
-run "echo 'from client 1' > workspace/shared.txt"
-sleep 1.5  # attribute cache (actimeo=1)
-run "echo 'from client 2' >> client2/shared.txt"
-sleep 1.5
-run "cat workspace/shared.txt"
-pause
-
-step "8. Snapshots are content-addressed"
+step "7. Snapshots are content-addressed"
 SNAP1="$(snap "agent edits")"
 run "echo 'more work' > workspace/later.txt"
 snap "more work" >/dev/null
@@ -187,15 +155,14 @@ say "both snapshots share unchanged files:"
 run "find state/snapshots/blobs -type f | wc -l"
 pause
 
-step "9. Restore a snapshot to a plain directory"
+step "8. Restore a snapshot to a plain directory"
 run "afs snapshot restore $SNAP1 restored"
 run "find restored -not -path '*/.git*' | sort"
 pause
 
-step "10. Boot a fresh workspace from a snapshot"
+step "9. Boot a fresh workspace from a snapshot"
 stop_server
 start_server --from-snapshot "$SNAP1" --reset
-mount_ws workspace
 run "afs status"
 run "cat workspace/README.md"
 run "ls workspace"

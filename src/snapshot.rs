@@ -22,7 +22,7 @@ use crate::blob::{BlobRef, Store};
 use crate::layer::{from_unix_secs, join, pread, split, unix_secs, Kind};
 use crate::rollsum::Chunker;
 use crate::schema::{format_time, parse_time, Blob, Common, Part, Schema, MAX_REFS};
-use crate::vfs::Vfs;
+use crate::vfs::{Vfs, HIDDEN_PREFIX};
 
 /// Files read, written, or restored at once.
 const FILE_CONCURRENCY: usize = 16;
@@ -350,7 +350,7 @@ fn put_tree<'a>(vfs: &'a Vfs, store: &'a Store, files: &'a Semaphore, path: Stri
             Kind::Dir => {
                 let mut names: Vec<String> = vfs.list_path(&path).await?.into_iter().map(|(n, _)| n).collect();
                 names.sort();
-                names.retain(|n| !vfs.excluded_from_snapshot(&join(&path, n)));
+                names.retain(|n| !n.starts_with(HIDDEN_PREFIX) && !vfs.excluded_from_snapshot(&join(&path, n)));
                 let kids = futures::future::try_join_all(names.iter().map(|n| put_tree(vfs, store, files, join(&path, n)))).await?;
                 let (mut nfiles, mut nbytes) = (0, 0);
                 let members = kids
@@ -387,7 +387,7 @@ pub async fn create(vfs: &Vfs, store: &Store, label: Option<String>) -> anyhow::
 
 fn set_meta(p: &Path, mode: u32, mtime: i64) -> anyhow::Result<()> {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
-    filetime::set_file_mtime(p, filetime::FileTime::from_unix_time(mtime, 0))?;
+    std::fs::set_times(p, std::fs::FileTimes::new().set_modified(from_unix_secs(mtime, 0)))?;
     Ok(())
 }
 

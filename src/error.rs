@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 
 /// A POSIX errno. Every filesystem operation in afs fails with one of these so
-/// the NFS frontend can map errors without losing information.
+/// the frontends can report errors without losing information.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Errno(pub i32);
 

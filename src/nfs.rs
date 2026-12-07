@@ -1,10 +1,12 @@
-//! NFSv3 frontend: serves the VFS over TCP so it can be mounted without
-//! kernel extensions (macOS `mount_nfs`, Linux `mount -t nfs`) and shared
-//! read-write by any number of clients, local or remote.
+//! NFSv3 frontend, used where FUSE needs a kernel extension (macOS): serves
+//! the VFS on a loopback port and mounts it with the OS's built-in NFS client.
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use anyhow::{bail, Context};
 use async_trait::async_trait;
 use nfsserve::nfs::{
     fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_atime, set_mode3, set_mtime,
@@ -13,6 +15,7 @@ use nfsserve::nfs::{
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 
+use crate::config::Config;
 use crate::error::Errno;
 use crate::layer::{from_unix_secs, unix_secs, Attr, Kind};
 use crate::overlay::SetAttr;
@@ -226,38 +229,66 @@ impl NFSFileSystem for NfsFs {
     }
 }
 
-pub async fn serve(vfs: Arc<Vfs>, listen: &str) -> anyhow::Result<NFSTcpListener<NfsFs>> {
-    let listener = NFSTcpListener::bind(listen, NfsFs::new(vfs)).await?;
-    Ok(listener)
+/// Client attribute cache timeout, in seconds. NFS has no way to invalidate
+/// the client's cache, so this bounds how stale a changed source can look.
+const ACTIMEO: u32 = 1;
+
+fn mount_command(port: u16, mountpoint: &Path) -> Vec<String> {
+    let opts = format!("vers=3,tcp,rsize=1048576,wsize=1048576,actimeo={ACTIMEO},port={port},mountport={port}");
+    let mp = mountpoint.display().to_string();
+    if cfg!(target_os = "macos") {
+        vec!["mount_nfs".into(), "-o".into(), format!("nolocks,{opts}"), "127.0.0.1:/".into(), mp]
+    } else {
+        vec!["mount".into(), "-t".into(), "nfs".into(), "-o".into(), format!("nolock,{opts}"), "127.0.0.1:/".into(), mp]
+    }
 }
 
-pub async fn run(listener: NFSTcpListener<NfsFs>) -> anyhow::Result<()> {
-    listener.handle_forever().await?;
+fn run(cmd: &[String]) -> anyhow::Result<()> {
+    let out = Command::new(&cmd[0]).args(&cmd[1..]).output().with_context(|| format!("running {}", cmd[0]))?;
+    if !out.status.success() {
+        bail!("{} failed: {}", cmd.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
     Ok(())
 }
 
-/// The OS command that mounts this server at `mountpoint`.
-pub fn mount_command(listen: &str, mountpoint: &std::path::Path, actimeo: u32) -> Vec<String> {
-    let (host, port) = listen.rsplit_once(':').unwrap_or((listen, "11111"));
-    let host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
-    let mp = mountpoint.display().to_string();
-    if cfg!(target_os = "macos") {
-        vec![
-            "mount_nfs".into(),
-            "-o".into(),
-            format!("nolocks,vers=3,tcp,rsize=1048576,wsize=1048576,actimeo={actimeo},port={port},mountport={port}"),
-            format!("{host}:/"),
-            mp,
-        ]
-    } else {
-        vec![
-            "mount".into(),
-            "-t".into(),
-            "nfs".into(),
-            "-o".into(),
-            format!("vers=3,tcp,nolock,rsize=1048576,wsize=1048576,actimeo={actimeo},port={port},mountport={port}"),
-            format!("{host}:/"),
-            mp,
-        ]
+/// A mounted workspace, served until `unmount`.
+pub struct Mounted {
+    mountpoint: PathBuf,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Mounted {
+    /// Resolves if the server stops, which only happens on an error. Unlike
+    /// FUSE, the server isn't told when the workspace is unmounted from outside.
+    pub async fn wait(&mut self) -> anyhow::Result<()> {
+        (&mut self.server).await??;
+        bail!("NFS server stopped")
     }
+
+    /// Unmounts, then stops the server. The order matters: anything touching
+    /// an NFS mount whose server is gone hangs. So if the mount is busy it is
+    /// unmounted by force.
+    pub async fn unmount(self) -> anyhow::Result<()> {
+        let mp = self.mountpoint.display().to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            run(&["umount".into(), mp.clone()]).or_else(|_| run(&["umount".into(), "-f".into(), mp]))
+        })
+        .await?;
+        self.server.abort();
+        res
+    }
+}
+
+/// Serves `vfs` on an ephemeral loopback port and mounts it at `mountpoint`.
+pub async fn mount(vfs: Arc<Vfs>, mountpoint: &Path, _config: &Config) -> anyhow::Result<Mounted> {
+    // NFSv3 has no authentication, so the server is only reachable locally.
+    let listener = NFSTcpListener::bind("127.0.0.1:0", NfsFs::new(vfs)).await?;
+    let cmd = mount_command(listener.get_listen_port(), mountpoint);
+    let server = tokio::spawn(async move { listener.handle_forever().await });
+    // The mount talks to the server above, so it must not block the runtime.
+    if let Err(e) = tokio::task::spawn_blocking(move || run(&cmd)).await? {
+        server.abort();
+        return Err(e);
+    }
+    Ok(Mounted { mountpoint: mountpoint.to_path_buf(), server })
 }

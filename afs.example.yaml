@@ -19,13 +19,12 @@ snapshots:
   # Mounts left out of snapshots, e.g. large datasets that don't change.
   exclude: [/data]
 
-nfs:
-  # Use 0.0.0.0:11111 to share the workspace read-write with other hosts.
-  # NFSv3 is unauthenticated: only do that on a trusted network.
-  listen: 127.0.0.1:11111
-  # Client attribute cache (seconds) used by `--mount`; lower = fresher view
-  # of other clients' writes.
-  actimeo: 1
+# Linux only (macOS mounts over loopback NFS and ignores this section).
+fuse:
+  # Let users other than the one running afs use the mount, e.g. to bind it
+  # into a container. Non-root users also need `user_allow_other` in
+  # /etc/fuse.conf.
+  allow_other: false
 
 # The workspace root is an empty, writable directory unless a mount with
 # `path: /` gives it a source.

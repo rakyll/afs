@@ -4,8 +4,8 @@ An overlay filesystem for agent workspaces, written in Rust.
 
 afs gives an agent a single directory (e.g. `/workspace`) assembled from
 several data sources: GCS buckets, git repos, and earlier snapshots. Every source is mounted copy-on-write, so the agent can
-change anything without touching the originals. The workspace can be shared
-read-write by many clients, and its contents can be saved as a deduplicated,
+change anything without touching the originals. The workspace is mounted as
+a local directory, and its contents can be saved as a deduplicated,
 content-addressed snapshot.
 
 ```
@@ -28,9 +28,6 @@ content-addressed snapshot.
     (optionally shallow). Each workspace gets its own copy-on-write view.
     Use `git+file:///path/to/repo` for a repo on the same machine.
   - `snapshot:<id>`: a previous snapshot. Its blobs are fetched lazily.
-- **Shareable read-write.** One `afs serve` process is the single source of
-  truth for a workspace. Any number of clients can mount it and see each
-  other's writes, locally or over NFS from other hosts.
 - **Snapshots.** These capture the merged workspace in a
   [Perkeep](https://perkeep.org)-style blob store. Files are split into
   content-defined chunks and described by JSON schema blobs, all addressed by
@@ -38,8 +35,9 @@ content-addressed snapshot.
   snapshots. Snapshots go to GCS, S3, or a local directory (or several at
   once, as replicas). They can be restored to a directory or used to boot a
   new workspace.
-- **Served over NFSv3.** This needs no kernel extension and works on macOS
-  and Linux.
+- **Mounted in user space.** `afs serve` mounts the workspace as a local
+  directory: with FUSE on Linux, and over a loopback NFSv3 server on macOS,
+  where FUSE would need a kernel extension. Neither needs root.
 
 ## Build
 
@@ -47,14 +45,22 @@ content-addressed snapshot.
 cargo build --release
 ```
 
+To run:
+
+- **Linux:** install `fuse3`. It provides `fusermount3`, which lets non-root
+  users mount.
+- **macOS:** nothing to install. The app that runs your shell needs access
+  to network volumes (System Settings > Privacy & Security > Files and
+  Folders); without it, the mount succeeds but reading it fails with
+  "Operation not permitted".
+
 ## Demo
 
 `./demo.sh` walks through every feature in a temp directory: overlay mounts,
-copy-on-write, whiteouts, git inside the overlay, two clients sharing one
-workspace, snapshots, restore, and booting from a snapshot. It works offline.
-Set `AFS_DEMO_GCS=gs://bucket/prefix` to include a GCS mount, and `PAUSE=1`
-to step through it. It uses `sudo` only for `mount`/`umount` when the OS
-requires it.
+copy-on-write, whiteouts, git inside the overlay, snapshots, restore, and
+booting from a snapshot. It works offline. Set
+`AFS_DEMO_GCS=gs://bucket/prefix` to include a GCS mount, and `PAUSE=1` to
+step through it.
 
 ## Quick start
 
@@ -85,14 +91,15 @@ files:
 ```
 
 ```sh
-# Serve over NFS and mount at /workspace (mounting needs root).
-sudo afs serve --mount
-
-# ...or serve and mount it yourself, possibly from other hosts:
-afs serve --listen 0.0.0.0:11111
-#   macOS: mount_nfs -o nolocks,vers=3,tcp,port=11111,mountport=11111 host:/ /workspace
-#   Linux: mount -t nfs -o vers=3,tcp,nolock,port=11111,mountport=11111 host:/ /workspace
+# Mount the workspace at /workspace. Runs until Ctrl-C or SIGTERM, and
+# unmounts on the way out.
+afs serve
 ```
+
+On Linux the mount is private to the user running afs. To let other users
+in, for example to bind the mount into a container, set
+`fuse.allow_other: true`. Non-root users also need `user_allow_other` in
+`/etc/fuse.conf`.
 
 afs reads its config from `afs.yaml` in the current directory, from
 `AFS_CONFIG`, or from the file passed with `-c/--config`. See
@@ -201,16 +208,26 @@ Git uses your normal git configuration (SSH keys, credential helpers).
   Renames across mounts return `EXDEV`. Removing or renaming a mount point
   returns `EBUSY`.
 - **Large GCS objects.** A GCS object is downloaded in full on first read.
-- **Inode numbers** are stable only for the life of the server. NFS clients
-  get stale handles after a restart and must remount.
-- **Shared read-write.** Consistency is close-to-open, governed by the NFS
-  `actimeo` setting. There is no cross-client byte-range locking: NFS is
-  mounted with `nolocks`.
-- **Loopback NFS on Linux.** A Linux host that mounts its own afs server can
-  deadlock under heavy memory pressure. For long-running Linux hosts, consider
-  serving from a separate machine, or adding a FUSE frontend.
-- **Security.** NFSv3 has no authentication. Bind to `127.0.0.1` unless the
-  network is trusted.
+- **Ownership.** Every file is owned by the user running afs. `chown` is
+  accepted and ignored.
+- **Inode numbers** are stable only for the life of the `afs serve` process.
+- **One host.** The mount is local. To use a workspace on another machine,
+  snapshot it and boot from the snapshot there.
+- **Linux (FUSE):**
+  - Files deleted while open stay usable until they are closed. Until then
+    they exist as `.afs-hidden-<n>` in their directory: hidden from listings
+    and snapshots, but `rmdir` of that directory fails with `ENOTEMPTY`.
+  - `umount` of the mountpoint stops `afs serve`.
+  - If afs is killed (`kill -9`), the mountpoint is left behind dead. Clear
+    it with `fusermount3 -u <mountpoint>`.
+- **macOS (NFS):**
+  - Changes to a source that happen behind the mount (a refreshed GCS
+    listing) can take a second to show up. There is no byte-range locking.
+  - The server listens on a loopback port only. NFSv3 has no authentication,
+    so other local users can reach that port.
+  - If the mount is still in use when afs stops, it is unmounted by force.
+  - If afs is killed (`kill -9`), anything touching the mountpoint hangs
+    until you run `umount -f <mountpoint>`.
 - **Shared caches.** Git clones are refreshed only when `update: true`, at
   startup. Changing a shared source changes what every workspace sees for
   files it hasn't modified.
@@ -233,6 +250,7 @@ Code map:
 | `src/schema.rs` | Perkeep schema blobs |
 | `src/rollsum.rs` | content-defined chunking |
 | `src/snapshot.rs` | snapshot create/list/restore, tree reading |
-| `src/nfs.rs` | NFSv3 server |
+| `src/fuse.rs` | FUSE frontend (Linux) |
+| `src/nfs.rs` | NFSv3 frontend (macOS) |
 | `src/control.rs` | daemon control socket |
 | `src/workspace.rs` | builds a workspace from `afs.yaml` |
